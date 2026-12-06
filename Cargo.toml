@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zoom-exporter-core",
+    "crates/zoom-exporter-agent",
+    "crates/zoom-cloud-exporter",
+]
+default-members = [
+    "crates/zoom-exporter-core",
+    "crates/zoom-exporter-agent",
+]
+
+[profile.dev]
+debug = 0
+incremental = false
+codegen-units = 1
+
+[profile.test]
+debug = 0
+incremental = false
+codegen-units = 1
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# Shared core reuse. The uploader workspace has no git remote yet; local development
+# uses this sibling path dependency. See docs/ARCHITECTURE.md for the migration plan.
+zoom-recording-core = { path = "../../zoom-local-recording-uploader/local-uploader-build/crates/zoom-recording-core" }
+zoom-uploader-agent = { path = "../../zoom-local-recording-uploader/local-uploader-build/crates/zoom-uploader-agent" }
+
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs", "io-util", "net", "signal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.2"
+url = "2"
+httpdate = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+dirs = "6"
+webbrowser = "1"
+tempfile = "3"
+fs2 = "0.4"
+walkdir = "2"
+futures-util = "0.3"
+hex = "0.4"
+bytes = "1"
+async-trait = "0.1"

@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Zoom Cloud Recording Exporter</title>
+    <link rel="stylesheet" href="src/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">Nimbuswhale tools</p>
+        <h1>Zoom Cloud Recording Exporter</h1>
+      </div>
+      <div class="topbar-status">
+        <span id="connection-badge" class="badge badge-muted">Checking connection</span>
+        <span id="version" class="version">v0.1.0</span>
+      </div>
+    </header>
+
+    <nav class="tabs" aria-label="Exporter sections">
+      <button class="tab is-active" data-tab="setup" type="button">Setup</button>
+      <button class="tab" data-tab="review" type="button">Review &amp; export</button>
+      <button class="tab" data-tab="activity" type="button">Activity</button>
+    </nav>
+
+    <main>
+      <section id="tab-setup" class="tab-panel" aria-labelledby="setup-heading">
+        <h2 id="setup-heading" class="sr-only">Setup</h2>
+        <div class="grid two">
+          <article class="panel">
+            <div class="panel-heading">
+              <h3>Zoom connection</h3>
+              <span id="connection-state" class="pill">not connected</span>
+            </div>
+            <div id="connection-summary" class="stack muted">Loading status…</div>
+            <label class="field">
+              <span>Public client ID</span>
+              <input id="zoom-client-id" type="text" autocomplete="off" placeholder="Stored in the OS keychain" />
+            </label>
+            <div class="actions">
+              <button id="connect-btn" class="primary" type="button">Connect with PKCE</button>
+              <button id="logout-btn" class="secondary" type="button">Disconnect</button>
+            </div>
+            <p class="hint">
+              Authorization Code + PKCE opens a loopback callback. Tokens are stored in the OS
+              keychain; this window only receives expiry, scope, and reference names.
+            </p>
+          </article>
+
+          <article class="panel">
+            <div class="panel-heading">
+              <h3>Destination</h3>
+              <button id="test-destination-btn" class="secondary" type="button">Test</button>
+            </div>
+            <div id="destination-summary" class="stack muted">Loading destination…</div>
+            <div class="actions">
+              <button id="open-destination-btn" class="secondary" type="button">Open local folder</button>
+            </div>
+            <p class="hint">
+              Local folders work without credentials. Google Drive uses the shared uploader core
+              provider; its refresh token is supplied out of band in this MVP.
+            </p>
+          </article>
+        </div>
+
+        <div class="grid two">
+          <article class="panel">
+            <div class="panel-heading">
+              <h3>Google Drive credentials</h3>
+              <span class="pill">keychain only</span>
+            </div>
+            <label class="field">
+              <span>Client ID</span>
+              <input id="drive-client-id" type="text" autocomplete="off" />
+            </label>
+            <label class="field">
+              <span>Client secret</span>
+              <input id="drive-client-secret" type="password" autocomplete="off" />
+            </label>
+            <label class="field">
+              <span>Refresh token</span>
+              <input id="drive-refresh-token" type="password" autocomplete="off" />
+            </label>
+            <div class="actions">
+              <button id="save-drive-secrets-btn" class="primary" type="button">Save Drive credentials</button>
+            </div>
+            <p id="drive-setup-hint" class="hint">
+              Create a Google Cloud Desktop OAuth client, enable the Drive API, authorize the Drive
+              scope, and obtain a refresh token. See README “Google Drive destination setup”.
+            </p>
+          </article>
+
+          <article class="panel">
+            <div class="panel-heading">
+              <h3>Destination configuration</h3>
+              <span class="pill">no secrets in config</span>
+            </div>
+            <form id="destination-form" class="form-grid">
+              <label class="field">
+                <span>ID</span>
+                <input id="destination-id" type="text" value="local-primary" />
+              </label>
+              <label class="field">
+                <span>Name</span>
+                <input id="destination-name" type="text" value="Local folder" />
+              </label>
+              <label class="field">
+                <span>Kind</span>
+                <select id="destination-kind">
+                  <option value="local">Local folder</option>
+                  <option value="google_drive">Google Drive</option>
+                </select>
+              </label>
+              <label class="field" id="local-root-field">
+                <span>Local folder path</span>
+                <input id="destination-root" type="text" placeholder="/path/to/exports" />
+              </label>
+              <label class="field is-hidden" id="drive-folder-field">
+                <span>Drive folder ID</span>
+                <input id="destination-folder" type="text" placeholder="Drive folder ID" />
+              </label>
+              <label class="checkbox">
+                <input id="destination-active" type="checkbox" checked />
+                <span>Make this the active destination</span>
+              </label>
+              <button class="primary" type="submit">Save destination</button>
+            </form>
+          </article>
+        </div>
+
+        <article class="panel">
+          <div class="panel-heading">
+            <h3>Keychain references</h3>
+            <span class="pill">values are never shown here</span>
+          </div>
+          <div id="secret-references" class="reference-list muted">Loading references…</div>
+        </article>
+      </section>
+
+      <section id="tab-review" class="tab-panel is-hidden" aria-labelledby="review-heading">
+        <h2 id="review-heading" class="sr-only">Review and export</h2>
+        <article class="panel">
+          <div class="panel-heading">
+            <h3>Export window</h3>
+            <span class="pill">authenticated user only</span>
+          </div>
+          <div class="range-row">
+            <label class="field">
+              <span>Start date</span>
+              <input id="start-date" type="date" />
+            </label>
+            <label class="field">
+              <span>End date</span>
+              <input id="end-date" type="date" />
+            </label>
+          </div>
+          <div class="actions">
+            <button id="enumerate-btn" class="secondary" type="button">Enumerate</button>
+            <button id="sync-btn" class="primary" type="button">Start export</button>
+            <button id="pause-btn" class="secondary" type="button">Pause</button>
+            <button id="resume-btn" class="secondary" type="button">Resume</button>
+            <button id="cancel-btn" class="danger" type="button">Cancel</button>
+          </div>
+          <p class="hint">
+            The effective Zoom window is shown after enumeration. Empty results mean “no recordings
+            in this range”, not an error. Account-wide admin export is out of scope for the MVP.
+          </p>
+        </article>
+
+        <article class="panel">
+          <div class="panel-heading">
+            <h3>Review</h3>
+            <span id="review-count" class="pill">not enumerated</span>
+          </div>
+          <div id="review-summary" class="stack muted">Choose a date range and enumerate.</div>
+          <div id="meeting-list" class="meeting-list"></div>
+          <div id="failure-list" class="failure-list"></div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-heading">
+            <h3>Last export result</h3>
+            <span id="sync-state" class="pill">idle</span>
+          </div>
+          <div id="sync-summary" class="stack muted">No export has run in this window yet.</div>
+        </article>
+      </section>
+
+      <section id="tab-activity" class="tab-panel is-hidden" aria-labelledby="activity-heading">
+        <h2 id="activity-heading" class="sr-only">Activity</h2>
+        <div class="grid two">
+          <article class="panel">
+            <div class="panel-heading">
+              <h3>Run state</h3>
+              <span id="run-state" class="pill">idle</span>
+            </div>
+            <div id="run-summary" class="stack muted">No run data yet.</div>
+            <div class="actions">
+              <button id="cleanup-btn" class="secondary" type="button">Clean staging</button>
+            </div>
+          </article>
+          <article class="panel">
+            <div class="panel-heading">
+              <h3>Counts</h3>
+            </div>
+            <div id="counts" class="stack muted">Loading counts…</div>
+          </article>
+        </div>
+        <article class="panel">
+          <div class="panel-heading">
+            <h3>Download jobs</h3>
+            <span class="pill">redacted paths and reasons</span>
+          </div>
+          <div id="job-list" class="table-wrap muted">No jobs yet.</div>
+        </article>
+        <article class="panel">
+          <div class="panel-heading">
+            <h3>Recent events</h3>
+            <span class="pill">no tokens or signed URLs</span>
+          </div>
+          <div id="event-list" class="event-list muted">No events yet.</div>
+        </article>
+      </section>
+    </main>
+
+    <div id="toast" class="toast is-hidden" role="status" aria-live="polite"></div>
+    <script src="src/main.js"></script>
+  </body>
+</html>
