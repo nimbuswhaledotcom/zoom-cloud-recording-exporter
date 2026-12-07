@@ -10,6 +10,7 @@ pub mod db;
 pub mod download;
 pub mod enumeration;
 pub mod error;
+pub mod fs_security;
 pub mod http;
 pub mod identity;
 pub mod model;

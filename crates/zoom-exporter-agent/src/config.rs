@@ -110,6 +110,8 @@ impl AppConfig {
         if self.active_destination.trim().is_empty() {
             self.active_destination = self.destinations[0].id.clone();
         }
+        validate_oauth_endpoint("zoom_authorize_url", &self.zoom_authorize_url)?;
+        validate_oauth_endpoint("zoom_token_endpoint", &self.zoom_token_endpoint)?;
         self.validate_destinations()?;
         if !self
             .destinations
@@ -133,7 +135,7 @@ impl AppConfig {
     /// `normalize`/`upsert_destination` validate every secret field.
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            zoom_exporter_core::fs_security::create_private_dir(parent)?;
         }
         let text = serde_json::to_string_pretty(self).map_err(|error| {
             ExporterError::Message(format!("unable to serialize config: {error}"))
@@ -309,6 +311,14 @@ pub fn local_destination(
     .map_err(|error| ExporterError::Message(format!("invalid local destination config: {error}")))
 }
 
+/// OAuth endpoints come from the config file and are handed to the browser or
+/// used for token exchange, so a plain-HTTP non-loopback URL is rejected.
+fn validate_oauth_endpoint(name: &str, value: &str) -> Result<()> {
+    zoom_exporter_core::http::parse_secure_url(value)
+        .map_err(|error| ExporterError::Message(format!("{name} is invalid: {}", error)))?;
+    Ok(())
+}
+
 fn validate_destination_list(destinations: &[DestinationConfig]) -> Result<()> {
     let mut seen = std::collections::HashSet::new();
     for destination in destinations {
@@ -456,6 +466,25 @@ mod tests {
             config.zoom_token_reference,
             zoom_exporter_core::oauth::DEFAULT_KEYCHAIN_REFERENCE
         );
+    }
+
+    #[test]
+    fn oauth_endpoints_must_be_secure_or_loopback() {
+        let mut config = AppConfig {
+            zoom_token_endpoint: "http://zoom.us/oauth/token".into(),
+            ..Default::default()
+        };
+        let error = config.normalize().expect_err("plain HTTP is rejected");
+        assert!(error.to_string().contains("zoom_token_endpoint"));
+
+        let mut config = AppConfig {
+            zoom_authorize_url: "http://[::1]:8080/oauth/authorize".into(),
+            zoom_token_endpoint: "http://127.0.0.1:8080/oauth/token".into(),
+            ..Default::default()
+        };
+        config
+            .normalize()
+            .expect("loopback HTTP endpoints are accepted");
     }
 
     #[test]

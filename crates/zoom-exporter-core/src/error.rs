@@ -99,7 +99,7 @@ pub enum ExporterError {
 
 impl From<reqwest::Error> for ExporterError {
     fn from(error: reqwest::Error) -> Self {
-        Self::Http(error.to_string())
+        Self::Http(crate::http::redacted_reqwest_error(&error))
     }
 }
 
@@ -146,3 +146,21 @@ impl ExporterError {
 }
 
 pub type Result<T> = std::result::Result<T, ExporterError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reqwest_errors_do_not_leak_the_request_url() {
+        let error = reqwest::Client::new()
+            .get("http://127.0.0.1:1/private/signed-url?token=secret-token")
+            .send()
+            .await
+            .expect_err("connection refused");
+        let text = ExporterError::from(error).to_string();
+        assert!(!text.contains("127.0.0.1"));
+        assert!(!text.contains("secret-token"));
+        assert!(text.contains("connection failed"));
+    }
+}

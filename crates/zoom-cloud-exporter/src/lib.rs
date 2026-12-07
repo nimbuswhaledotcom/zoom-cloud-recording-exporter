@@ -4,7 +4,7 @@
 
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use tauri::{Manager, State};
@@ -14,8 +14,9 @@ use zoom_exporter_agent::core::download::redacted_error_text;
 use zoom_exporter_agent::core::error::ExporterError;
 use zoom_exporter_agent::core::sync::local_destination_root;
 use zoom_exporter_agent::service::{
-    date_range_from_strings, CleanupReport, ConnectReport, EventView, ExporterService, JobView,
-    LogoutReport, ReviewView, SecretStoredReport, StatusReport, SyncOutcome, TestDestinationReport,
+    date_range_from_strings, CleanupReport, ConnectReport, ExporterService, LogoutReport,
+    ProgressReport, ReviewView, SecretStoredReport, StatusReport, SyncOutcome,
+    TestDestinationReport,
 };
 use zoom_recording_core::ledger::DestinationConfig;
 
@@ -23,6 +24,8 @@ struct AppState {
     service: Arc<ExporterService>,
     control: Arc<AtomicSyncControl>,
     running: Arc<AtomicBool>,
+    last_outcome: Arc<Mutex<Option<SyncOutcome>>>,
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl AppState {
@@ -32,6 +35,8 @@ impl AppState {
             service: Arc::new(service),
             control: Arc::new(AtomicSyncControl::new()),
             running: Arc::new(AtomicBool::new(false)),
+            last_outcome: Arc::new(Mutex::new(None)),
+            last_error: Arc::new(Mutex::new(None)),
         })
     }
 }
@@ -48,17 +53,14 @@ struct RunStatusReport {
     running: bool,
     paused: bool,
     cancelled: bool,
-    status: StatusReport,
-    jobs: Vec<JobView>,
-    events: Vec<EventView>,
+    progress: ProgressReport,
+    outcome: Option<SyncOutcome>,
+    error: Option<String>,
 }
 
-struct RunningGuard(Arc<AtomicBool>);
-
-impl Drop for RunningGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
+#[derive(Debug, Clone, Serialize)]
+struct SyncStartReport {
+    started: bool,
 }
 
 fn redacted_error(error: ExporterError) -> String {
@@ -74,13 +76,19 @@ fn control_report(state: &AppState) -> ControlReport {
 }
 
 #[tauri::command]
-fn app_status(state: State<'_, AppState>) -> Result<StatusReport, String> {
-    state.service.status().map_err(redacted_error)
+async fn app_status(state: State<'_, AppState>) -> Result<StatusReport, String> {
+    let service = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || service.status().map_err(redacted_error))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn config_view(state: State<'_, AppState>) -> ConfigView {
-    state.service.config_view()
+async fn config_view(state: State<'_, AppState>) -> Result<ConfigView, String> {
+    let service = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || service.config_view())
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -96,8 +104,11 @@ async fn connect(
 }
 
 #[tauri::command]
-fn logout(state: State<'_, AppState>) -> Result<LogoutReport, String> {
-    state.service.logout().map_err(redacted_error)
+async fn logout(state: State<'_, AppState>) -> Result<LogoutReport, String> {
+    let service = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || service.logout().map_err(redacted_error))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -116,7 +127,7 @@ async fn start_sync(
     state: State<'_, AppState>,
     start: String,
     end: String,
-) -> Result<SyncOutcome, String> {
+) -> Result<SyncStartReport, String> {
     let range = date_range_from_strings(&start, &end).map_err(redacted_error)?;
     if state
         .running
@@ -126,10 +137,21 @@ async fn start_sync(
         return Err("a sync is already running".into());
     }
     state.control.reset();
-    let _guard = RunningGuard(state.running.clone());
     let service = state.service.clone();
     let control = state.control.clone();
-    service.sync(range, control).await.map_err(redacted_error)
+    let running = state.running.clone();
+    let last_outcome = state.last_outcome.clone();
+    let last_error = state.last_error.clone();
+    *lock(&last_outcome) = None;
+    *lock(&last_error) = None;
+    tauri::async_runtime::spawn(async move {
+        match service.sync(range, control).await {
+            Ok(outcome) => *lock(&last_outcome) = Some(outcome),
+            Err(error) => *lock(&last_error) = Some(redacted_error(error)),
+        }
+        running.store(false, Ordering::Release);
+    });
+    Ok(SyncStartReport { started: true })
 }
 
 #[tauri::command]
@@ -151,17 +173,19 @@ fn cancel_sync(state: State<'_, AppState>) -> ControlReport {
 }
 
 #[tauri::command]
-fn run_status(state: State<'_, AppState>) -> Result<RunStatusReport, String> {
-    let status = state.service.status().map_err(redacted_error)?;
-    let jobs = state.service.jobs().map_err(redacted_error)?;
-    let events = state.service.events(50).map_err(redacted_error)?;
+async fn run_status(state: State<'_, AppState>) -> Result<RunStatusReport, String> {
+    let service = state.service.clone();
+    let progress =
+        tauri::async_runtime::spawn_blocking(move || service.progress().map_err(redacted_error))
+            .await
+            .map_err(|error| error.to_string())??;
     Ok(RunStatusReport {
         running: state.running.load(Ordering::Acquire),
         paused: state.control.is_paused(),
         cancelled: state.control.is_cancelled(),
-        status,
-        jobs,
-        events,
+        progress,
+        outcome: lock(&state.last_outcome).clone(),
+        error: lock(&state.last_error).clone(),
     })
 }
 
@@ -184,56 +208,76 @@ async fn cleanup(state: State<'_, AppState>) -> Result<CleanupReport, String> {
 }
 
 #[tauri::command]
-fn set_secret(
+async fn set_secret(
     state: State<'_, AppState>,
     reference: String,
     value: String,
 ) -> Result<SecretStoredReport, String> {
-    state
-        .service
-        .set_secret(&reference, &value)
-        .map_err(redacted_error)
+    let service = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        service
+            .set_secret(&reference, &value)
+            .map_err(redacted_error)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn save_destination(
+async fn save_destination(
     state: State<'_, AppState>,
     destination: DestinationConfig,
     make_active: bool,
 ) -> Result<ConfigView, String> {
-    state
-        .service
-        .save_destination(destination, make_active)
-        .map_err(redacted_error)
+    let service = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        service
+            .save_destination(destination, make_active)
+            .map_err(redacted_error)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn open_destination(state: State<'_, AppState>) -> Result<String, String> {
-    let config = state.service.config_view();
-    let destination = config
-        .destinations
-        .iter()
-        .find(|destination| destination.id == config.active_destination)
-        .ok_or_else(|| "active destination is not defined".to_owned())?;
-    if destination.kind != "local" {
-        return Ok(format!(
-            "{} is a {} destination; open it from its provider.",
-            destination.name, destination.kind
-        ));
-    }
-    let destination_config = DestinationConfig {
-        id: destination.id.clone(),
-        name: destination.name.clone(),
-        kind: destination.kind.clone(),
-        concurrency: destination.concurrency,
-        config: destination.config.clone(),
-    };
-    let path = local_destination_root(&destination_config)
-        .ok_or_else(|| "local destination has no root path".to_owned())?;
-    std::fs::create_dir_all(&path)
-        .map_err(|error| format!("unable to create {}: {error}", path.display()))?;
-    open_path(&path)?;
-    Ok(path.display().to_string())
+async fn open_destination(state: State<'_, AppState>) -> Result<String, String> {
+    let service = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = service.config_view();
+        let destination = config
+            .destinations
+            .iter()
+            .find(|destination| destination.id == config.active_destination)
+            .ok_or_else(|| "active destination is not defined".to_owned())?;
+        if destination.kind != "local" {
+            return Ok(format!(
+                "{} is a {} destination; open it from its provider.",
+                destination.name, destination.kind
+            ));
+        }
+        let destination_config = DestinationConfig {
+            id: destination.id.clone(),
+            name: destination.name.clone(),
+            kind: destination.kind.clone(),
+            concurrency: destination.concurrency,
+            config: destination.config.clone(),
+        };
+        let path = local_destination_root(&destination_config)
+            .ok_or_else(|| "local destination has no root path".to_owned())?;
+        zoom_exporter_agent::core::fs_security::create_private_dir(&path)
+            .map_err(|error| format!("unable to create {}: {error}", path.display()))?;
+        open_path(&path)?;
+        Ok(path.display().to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Recovers a poisoned lock instead of panicking in a UI command.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn open_path(path: &std::path::Path) -> Result<(), String> {

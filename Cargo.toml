@@ -33,6 +33,7 @@ httpdate = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 dirs = "6"
+keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native-async-persistent", "crypto-rust"] }
 webbrowser = "1"
 tempfile = "3"
 fs2 = "0.4"

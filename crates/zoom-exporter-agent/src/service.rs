@@ -306,6 +306,16 @@ pub struct SyncOutcome {
     pub cancelled: bool,
 }
 
+/// A keychain-free snapshot for desktop progress polling. It reads only the
+/// local SQLite cache, so a 2-second poll cannot hammer the OS keychain.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProgressReport {
+    pub counts: StatusCounts,
+    pub jobs: Vec<JobView>,
+    pub events: Vec<EventView>,
+    pub failed_files: Vec<FailedFileView>,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CleanupReport {
     pub removed_orphaned_parts: Vec<String>,
@@ -460,7 +470,7 @@ impl ExporterService {
     /// itself. The lock is released when the guard is dropped, including on
     /// error or panic.
     fn acquire_sync_lock(&self, config: &AppConfig) -> Result<SyncRunLock> {
-        std::fs::create_dir_all(&config.data_dir)?;
+        zoom_exporter_core::fs_security::create_private_dir(&config.data_dir)?;
         let path = config.data_dir.join("sync.lock");
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -663,7 +673,7 @@ impl ExporterService {
             .map_err(|error| augment_drive_error(&destination, error, &config))?;
         let ledger = Arc::new(Ledger::open(config.core_ledger_path())?);
         let downloader = Downloader::new(tokens)?.with_control(control.clone());
-        std::fs::create_dir_all(config.staging_root())?;
+        zoom_exporter_core::fs_security::create_private_dir(&config.staging_root())?;
         let destination_root = local_destination_root(&destination);
         let engine = SyncEngine::new(
             &db,
@@ -760,11 +770,7 @@ impl ExporterService {
     /// The value is never included in the returned report.
     pub fn set_secret(&self, reference: &str, value: &str) -> Result<SecretStoredReport> {
         let reference = reference.trim();
-        if reference.is_empty() || !reference.contains('/') {
-            return Err(ExporterError::Message(format!(
-                "secret reference '{reference}' must use the service/account form"
-            )));
-        }
+        crate::keychain::parse_reference(reference)?;
         if value.is_empty() {
             return Err(ExporterError::Message(format!(
                 "secret value for reference '{reference}' is empty"
@@ -805,6 +811,38 @@ impl ExporterService {
             .into_iter()
             .map(JobView::from)
             .collect())
+    }
+
+    /// Lightweight status for UI polling: counts, jobs, events, and failures
+    /// from the local database. It never reads the OS keychain.
+    pub fn progress(&self) -> Result<ProgressReport> {
+        let db = self.open_db()?;
+        let identity = db.load_identity()?;
+        let (jobs, events, failed_files, active_parts) = match &identity {
+            Some(identity) => (
+                db.download_jobs(&identity.account_id)?,
+                db.recent_events(&identity.account_id, 20)?,
+                db.failed_files(&identity.account_id)?,
+                db.active_part_paths(&identity.account_id)?.len(),
+            ),
+            None => (Vec::new(), Vec::new(), Vec::new(), 0),
+        };
+        let mut by_phase = BTreeMap::new();
+        for job in &jobs {
+            *by_phase.entry(job.phase.as_str().to_owned()).or_insert(0) += 1;
+        }
+        let counts = StatusCounts {
+            total_jobs: jobs.len(),
+            by_phase,
+            active_parts,
+            failed_files: failed_files.len(),
+        };
+        Ok(ProgressReport {
+            counts,
+            jobs: jobs.into_iter().map(JobView::from).collect(),
+            events: events.into_iter().map(EventView::from).collect(),
+            failed_files: failed_files.into_iter().map(FailedFileView::from).collect(),
+        })
     }
 
     pub fn events(&self, limit: usize) -> Result<Vec<EventView>> {
@@ -1206,6 +1244,31 @@ mod tests {
         let first = service.token_manager().expect("first manager");
         let second = service.token_manager().expect("second manager");
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn set_secret_requires_the_exporter_keychain_namespace() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let config = local_only_config(temp.path().join("data"), temp.path().join("exports"))
+            .expect("config builds");
+        let backend = Arc::new(MemorySecretBackend::new());
+        let service = ExporterService::new(
+            config,
+            temp.path().join("config.json"),
+            backend.clone(),
+            backend,
+            Arc::new(SystemDiskProbe),
+            Arc::new(NoopBrowser),
+        )
+        .expect("service builds");
+        let error = service
+            .set_secret("ZoomLocalUploader/zoom-oauth", "value")
+            .expect_err("foreign namespace is rejected");
+        assert!(error.to_string().contains("zoom-cloud-exporter/"));
+        let stored = service
+            .set_secret("zoom-cloud-exporter/zoom-oauth", "value")
+            .expect("exporter namespace is stored");
+        assert!(stored.stored);
     }
 
     #[tokio::test(flavor = "current_thread")]

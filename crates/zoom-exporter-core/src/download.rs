@@ -816,10 +816,10 @@ impl Downloader {
         }
         let _ = validate_download_url(&request.download_url)?;
         if let Some(parent) = request.part_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+            crate::fs_security::create_private_dir_async(parent).await?;
         }
         if let Some(parent) = request.final_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+            crate::fs_security::create_private_dir_async(parent).await?;
         }
 
         let mut restarts = 0u32;

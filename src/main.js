@@ -4,6 +4,8 @@ const byId = (id) => document.getElementById(id);
 const state = {
   polling: null,
   syncInFlight: false,
+  review: null,
+  lastRange: null,
 };
 
 const secretReferences = {
@@ -140,6 +142,15 @@ function renderConfig(config) {
   } else {
     summary.textContent = "No active destination is configured.";
   }
+  const select = byId("destination-select");
+  select.replaceChildren();
+  for (const destination of config.destinations) {
+    const option = document.createElement("option");
+    option.value = destination.id;
+    option.textContent = `${destination.name} (${destination.kind})`;
+    option.selected = destination.id === config.active_destination;
+    select.append(option);
+  }
   const configPath = document.createElement("div");
   configPath.textContent = `Config: ${config.config_path}`;
   summary.append(configPath);
@@ -165,9 +176,41 @@ function renderReview(review) {
     summary.append(rate);
   }
 
+  state.review = review;
+  renderMeetingList();
+  renderFailureList(review.item_failures);
+}
+
+function renderFailureList(failures) {
+  const list = byId("failure-list");
+  list.replaceChildren();
+  for (const failure of failures) {
+    const row = document.createElement("div");
+    row.className = "failure";
+    row.textContent = `${failure.meeting_uuid}${failure.zoom_file_id ? ` / ${failure.zoom_file_id}` : ""}: ${failure.reason}`;
+    list.append(row);
+  }
+}
+
+function renderMeetingList() {
   const meetings = byId("meeting-list");
   meetings.replaceChildren();
+  const review = state.review;
+  if (!review) return;
+  const filter = byId("review-filter").value.trim().toLowerCase();
+  let shown = 0;
   for (const meeting of review.meetings) {
+    const haystack = [
+      meeting.topic,
+      meeting.meeting_uuid,
+      meeting.start_time,
+      ...meeting.files.map((file) => `${file.file_type} ${file.file_extension}`),
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    if (filter && !haystack.includes(filter)) continue;
+    shown += 1;
     const card = document.createElement("div");
     card.className = "meeting";
     const heading = document.createElement("div");
@@ -197,14 +240,11 @@ function renderReview(review) {
     }
     meetings.append(card);
   }
-
-  const failures = byId("failure-list");
-  failures.replaceChildren();
-  for (const failure of review.item_failures) {
-    const row = document.createElement("div");
-    row.className = "failure";
-    row.textContent = `${failure.meeting_uuid}${failure.zoom_file_id ? ` / ${failure.zoom_file_id}` : ""}: ${failure.reason}`;
-    failures.append(row);
+  if (!shown) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = filter ? "No meetings match the filter." : "No meetings in this range.";
+    meetings.append(empty);
   }
 }
 
@@ -233,25 +273,34 @@ function renderSync(outcome) {
 }
 
 function renderRunStatus(run) {
-  byId("run-state").textContent = run.running ? "running" : run.paused ? "paused" : "idle";
+  const progress = run.progress || {};
+  const counts = progress.counts || {};
+  byId("run-state").textContent = run.running ? "running" : run.paused ? "paused" : run.cancelled ? "cancelled" : "idle";
   const summary = byId("run-summary");
   summary.replaceChildren();
   const rows = [
-    `Running: ${run.running}`,
-    `Paused: ${run.paused}`,
-    `Cancelled: ${run.cancelled}`,
-    `Jobs: ${run.jobs.length}`,
-    `Events: ${run.events.length}`,
+    `Running: ${run.running} · paused: ${run.paused} · cancelled: ${run.cancelled}`,
+    `Download jobs: ${text(counts.total_jobs, "0")} · active partial files: ${text(counts.active_parts, "0")} · failed files: ${text(counts.failed_files, "0")}`,
   ];
+  for (const [phase, count] of Object.entries(counts.by_phase || {})) rows.push(`${phase}: ${count}`);
+  if (run.error) rows.push(`Last error: ${run.error}`);
+  if (run.outcome) {
+    rows.push(`Last export: ${run.outcome.cancelled ? "cancelled" : run.outcome.paused ? "paused" : "complete"} · manifested ${run.outcome.manifested} · core failed ${run.outcome.core_failed}`);
+  }
+  for (const failure of progress.failed_files || []) {
+    rows.push(`Failed ${failure.meeting_uuid}${failure.zoom_file_id ? ` / ${failure.zoom_file_id}` : ""}: ${text(failure.reason, "unknown reason")}`);
+  }
   for (const row of rows) {
     const line = document.createElement("div");
     line.textContent = row;
     summary.append(line);
   }
+  if (run.outcome) renderSync(run.outcome);
 
   const jobs = byId("job-list");
   jobs.replaceChildren();
-  if (!run.jobs.length) {
+  const progressJobs = progress.jobs || [];
+  if (!progressJobs.length) {
     jobs.textContent = "No download jobs yet.";
   } else {
     const table = document.createElement("table");
@@ -264,7 +313,7 @@ function renderRunStatus(run) {
     }
     head.append(headRow);
     const body = document.createElement("tbody");
-    for (const job of run.jobs) {
+    for (const job of progressJobs) {
       const row = document.createElement("tr");
       const values = [job.meeting_uuid, job.zoom_file_id, job.phase, job.bytes_downloaded, job.failure_reason || ""];
       for (const value of values) {
@@ -282,10 +331,11 @@ function renderRunStatus(run) {
 
   const events = byId("event-list");
   events.replaceChildren();
-  if (!run.events.length) {
+  const progressEvents = progress.events || [];
+  if (!progressEvents.length) {
     events.textContent = "No events yet.";
   } else {
-    for (const event of run.events) {
+    for (const event of progressEvents) {
       const row = document.createElement("div");
       row.className = "event";
       const heading = document.createElement("div");
@@ -322,6 +372,40 @@ async function refreshRunStatus() {
   } catch (error) {
     toast(error.message || String(error), "error");
   }
+}
+
+async function pollRun() {
+  if (!state.syncInFlight) return;
+  try {
+    const run = await call("run_status");
+    renderRunStatus(run);
+    if (!run.running) {
+      state.syncInFlight = false;
+      setBusy(false);
+      stopPolling();
+      if (run.error) {
+        toast(run.error, "error");
+      } else if (run.outcome) {
+        toast(run.outcome.cancelled ? "Export cancelled." : run.outcome.paused ? "Export paused." : "Export complete.");
+      }
+      await refreshStatus();
+    }
+  } catch (error) {
+    toast(error.message || String(error), "error");
+  }
+}
+
+/// Polls progress only while a run is active, so an idle window makes no
+/// keychain or database calls in the background.
+function ensurePolling() {
+  if (state.polling) return;
+  state.polling = setInterval(pollRun, 2000);
+  pollRun();
+}
+
+function stopPolling() {
+  clearInterval(state.polling);
+  state.polling = null;
 }
 
 function syncDestinationFields() {
@@ -367,18 +451,21 @@ async function saveSecret(reference, value) {
 }
 
 async function saveDriveSecrets() {
-  const clientId = byId("drive-client-id").value.trim();
-  const clientSecret = byId("drive-client-secret").value.trim();
-  const refreshToken = byId("drive-refresh-token").value.trim();
-  if (!clientId || !clientSecret || !refreshToken) {
-    throw new Error("Enter all three Google Drive credentials before saving.");
+  const fields = [
+    { reference: secretReferences.driveClientId, input: byId("drive-client-id"), secret: false },
+    { reference: secretReferences.driveClientSecret, input: byId("drive-client-secret"), secret: true },
+    { reference: secretReferences.driveRefreshToken, input: byId("drive-refresh-token"), secret: true },
+  ];
+  let saved = 0;
+  for (const field of fields) {
+    const value = field.input.value.trim();
+    if (!value) continue;
+    await saveSecret(field.reference, value);
+    if (field.secret) field.input.value = "";
+    saved += 1;
   }
-  await saveSecret(secretReferences.driveClientId, clientId);
-  await saveSecret(secretReferences.driveClientSecret, clientSecret);
-  await saveSecret(secretReferences.driveRefreshToken, refreshToken);
-  byId("drive-client-secret").value = "";
-  byId("drive-refresh-token").value = "";
-  toast("Google Drive credentials saved to the OS keychain.");
+  if (!saved) throw new Error("Enter at least one Google Drive credential to save.");
+  toast(`Saved ${saved} credential${saved === 1 ? "" : "s"} to the OS keychain.`);
   await refreshStatus();
 }
 
@@ -403,19 +490,14 @@ async function startSync() {
   const start = byId("start-date").value;
   const end = byId("end-date").value;
   if (!start || !end) throw new Error("Choose both a start and end date.");
+  state.lastRange = { start, end };
+  await call("start_sync", { start, end });
   state.syncInFlight = true;
   setBusy(true);
   byId("sync-state").textContent = "running";
-  try {
-    const outcome = await call("start_sync", { start, end });
-    renderSync(outcome);
-    toast(outcome.cancelled ? "Export cancelled." : outcome.paused ? "Export paused." : "Export complete.");
-    await refreshStatus();
-    await refreshRunStatus();
-  } finally {
-    state.syncInFlight = false;
-    setBusy(false);
-  }
+  toast("Export started.");
+  ensurePolling();
+  await refreshRunStatus();
 }
 
 function bindTabs() {
@@ -457,10 +539,24 @@ function bindActions() {
     const report = await call("test_destination", { id: null });
     toast(`${report.kind} test: ${report.message}`);
   }));
+  byId("activate-destination-btn").addEventListener("click", () => runAction(async () => {
+    const id = byId("destination-select").value;
+    const config = await call("config_view");
+    const destination = config.destinations.find((candidate) => candidate.id === id);
+    if (!destination) throw new Error("Choose a destination to switch to.");
+    await call("save_destination", { destination, makeActive: true });
+    toast(`Active destination is now ${destination.name}.`);
+    await refreshStatus();
+  }));
   byId("open-destination-btn").addEventListener("click", () => runAction(async () => {
     const result = await call("open_destination");
     toast(result);
   }));
+  byId("retry-failed-btn").addEventListener("click", () => runAction(async () => {
+    if (!state.lastRange) throw new Error("Start an export first; failed jobs are retried by the next run.");
+    await startSync();
+  }));
+  byId("review-filter").addEventListener("input", renderMeetingList);
   byId("cleanup-btn").addEventListener("click", () => runAction(async () => {
     const report = await call("cleanup");
     toast(`Cleanup removed ${report.removed_orphaned_parts.length} orphan parts and ${report.removed_manifested_files.length} manifested staging files.`);
@@ -497,11 +593,16 @@ async function init() {
   defaultRange();
   syncDestinationFields();
   await runAction(refreshStatus);
-  await refreshRunStatus();
-  state.polling = setInterval(() => {
-    if (document.visibilityState === "visible") refreshRunStatus();
-  }, 2000);
+  await runAction(async () => {
+    const run = await call("run_status");
+    renderRunStatus(run);
+    if (run.running) {
+      state.syncInFlight = true;
+      setBusy(true);
+      ensurePolling();
+    }
+  });
 }
 
-window.addEventListener("beforeunload", () => clearInterval(state.polling));
+window.addEventListener("beforeunload", stopPolling);
 init();

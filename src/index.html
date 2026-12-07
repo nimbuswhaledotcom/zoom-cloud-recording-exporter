@@ -55,7 +55,12 @@
               <button id="test-destination-btn" class="secondary" type="button">Test</button>
             </div>
             <div id="destination-summary" class="stack muted">Loading destination…</div>
+            <label class="field">
+              <span>Active destination</span>
+              <select id="destination-select"></select>
+            </label>
             <div class="actions">
+              <button id="activate-destination-btn" class="secondary" type="button">Switch destination</button>
               <button id="open-destination-btn" class="secondary" type="button">Open local folder</button>
             </div>
             <p class="hint">
@@ -175,6 +180,13 @@
             <span id="review-count" class="pill">not enumerated</span>
           </div>
           <div id="review-summary" class="stack muted">Choose a date range and enumerate.</div>
+          <label class="field">
+            <span>Filter meetings</span>
+            <input id="review-filter" type="text" placeholder="Topic, date, UUID, or file type" />
+          </label>
+          <div class="actions">
+            <button id="retry-failed-btn" class="secondary" type="button">Retry failed</button>
+          </div>
           <div id="meeting-list" class="meeting-list"></div>
           <div id="failure-list" class="failure-list"></div>
         </article>

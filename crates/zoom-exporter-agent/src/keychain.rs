@@ -11,7 +11,44 @@ use std::sync::Arc;
 
 use zoom_exporter_core::error::{ExporterError, Result};
 use zoom_exporter_core::oauth::{TokenStore, DEFAULT_KEYCHAIN_REFERENCE};
-use zoom_uploader_agent::credentials;
+
+/// The exporter owns this keychain service namespace. References passed by a
+/// caller must start with `zoom-cloud-exporter/`, so a config typo or a stale
+/// UI request can never read another application's credentials.
+pub const KEYCHAIN_SERVICE: &str = "zoom-cloud-exporter";
+const MAX_ACCOUNT_CHARS: usize = 256;
+
+/// Validates a `zoom-cloud-exporter/<account>` reference and returns its parts.
+pub fn parse_reference(reference: &str) -> Result<(&str, &str)> {
+    let invalid = |why: String| ExporterError::Keychain(why);
+    let (service, account) = reference.split_once('/').ok_or_else(|| {
+        invalid(format!(
+            "secret reference '{reference}' must use the service/account form"
+        ))
+    })?;
+    if service != KEYCHAIN_SERVICE {
+        return Err(invalid(format!(
+            "secret reference '{reference}' must start with '{KEYCHAIN_SERVICE}/'"
+        )));
+    }
+    if account.is_empty() {
+        return Err(invalid(format!(
+            "secret reference '{reference}' has an empty account"
+        )));
+    }
+    if account.chars().count() > MAX_ACCOUNT_CHARS || account.chars().any(char::is_control) {
+        return Err(invalid(format!(
+            "secret reference '{reference}' has a too-long or invalid account"
+        )));
+    }
+    Ok((service, account))
+}
+
+fn entry(reference: &str) -> Result<keyring::Entry> {
+    let (service, account) = parse_reference(reference)?;
+    keyring::Entry::new(service, account)
+        .map_err(|error| ExporterError::Keychain(error.to_string()))
+}
 
 /// A single secret entry addressed by a `service/account` reference.
 ///
@@ -23,27 +60,29 @@ pub trait SecretBackend: Send + Sync {
     fn delete(&self, reference: &str) -> Result<()>;
 }
 
-/// Production backend using the uploader agent's OS keychain helpers.
+/// Production backend using the OS keychain directly. One `get_password` call
+/// distinguishes a missing entry from a real keychain failure, so status
+/// polling does not probe the store twice.
 pub struct OsKeychainBackend;
 
 impl SecretBackend for OsKeychainBackend {
     fn load(&self, reference: &str) -> Result<Option<String>> {
-        match credentials::secret_exists(reference) {
-            Ok(false) => Ok(None),
-            Ok(true) => credentials::load_secret(reference)
-                .map(Some)
-                .map_err(|error| ExporterError::Keychain(error.to_string())),
+        match entry(reference)?.get_password() {
+            Ok(value) => Ok(Some(value)),
+            Err(keyring::Error::NoEntry) => Ok(None),
             Err(error) => Err(ExporterError::Keychain(error.to_string())),
         }
     }
 
     fn store(&self, reference: &str, value: &str) -> Result<()> {
-        credentials::store_secret(reference, value)
+        entry(reference)?
+            .set_password(value)
             .map_err(|error| ExporterError::Keychain(error.to_string()))
     }
 
     fn delete(&self, reference: &str) -> Result<()> {
-        credentials::delete_secret(reference)
+        entry(reference)?
+            .delete_credential()
             .map_err(|error| ExporterError::Keychain(error.to_string()))
     }
 }
@@ -105,6 +144,18 @@ mod tests {
     fn default_reference_is_stable() {
         let store = KeychainTokenStore::with_default_reference();
         assert_eq!(store.reference(), "zoom-cloud-exporter/zoom-oauth");
+    }
+
+    #[test]
+    fn references_must_use_the_exporter_service_namespace() {
+        assert_eq!(
+            parse_reference("zoom-cloud-exporter/zoom-oauth").unwrap(),
+            ("zoom-cloud-exporter", "zoom-oauth")
+        );
+        assert!(parse_reference("ZoomLocalUploader/zoom-oauth").is_err());
+        assert!(parse_reference("zoom-cloud-exporter/").is_err());
+        assert!(parse_reference("zoom-cloud-exporter/bad\naccount").is_err());
+        assert!(parse_reference("no-slash").is_err());
     }
 
     #[test]

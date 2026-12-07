@@ -86,7 +86,7 @@ pub struct ExporterDb {
 impl ExporterDb {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::fs_security::create_private_dir(parent)?;
         }
         #[cfg(unix)]
         {

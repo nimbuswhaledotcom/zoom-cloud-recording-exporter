@@ -39,6 +39,9 @@ pub const REFRESH_MARGIN_SECONDS: i64 = 300;
 
 const MAX_ERROR_BODY_CHARS: usize = 512;
 const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
+/// Zoom API and token responses are small JSON documents. Anything larger is a
+/// provider problem, and buffering it without a limit can grow memory.
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
@@ -46,10 +49,20 @@ const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
 // ---------------------------------------------------------------------------
 
 /// A PKCE verifier and its S256 challenge.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Pkce {
     pub verifier: String,
     pub challenge: String,
+}
+
+impl fmt::Debug for Pkce {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Pkce")
+            .field("verifier", &"<redacted>")
+            .field("challenge", &self.challenge)
+            .finish()
+    }
 }
 
 /// Generates a 32-byte random verifier and its S256 challenge. The verifier is
@@ -174,12 +187,12 @@ impl LoopbackCallback {
             let method = parts.next().unwrap_or_default();
             let target = parts.next().unwrap_or_default();
             if method != "GET" {
-                respond(&mut stream, 405, "Only GET requests are accepted.").await?;
+                respond(&mut stream, 405, "Only GET requests are accepted.").await;
                 continue;
             }
             let (path, query) = target.split_once('?').unwrap_or((target, ""));
             if path != CALLBACK_PATH {
-                respond(&mut stream, 404, "Waiting for the OAuth callback.").await?;
+                respond(&mut stream, 404, "Waiting for the OAuth callback.").await;
                 continue;
             }
             match parse_callback_query(query, expected_state) {
@@ -189,16 +202,33 @@ impl LoopbackCallback {
                         200,
                         "Authorization complete. You can close this window.",
                     )
-                    .await?;
+                    .await;
                     return Ok(code);
                 }
+                // A spoofed or malformed request must not end the login: the
+                // real browser callback can still arrive before the deadline.
+                Err(error) if is_ignorable_callback_error(&error) => {
+                    respond(&mut stream, 400, &error.to_string()).await;
+                    continue;
+                }
+                // A denial from Zoom carries a valid state, so it is final.
                 Err(error) => {
-                    respond(&mut stream, 400, &error.to_string()).await?;
+                    respond(&mut stream, 400, &error.to_string()).await;
                     return Err(error);
                 }
             }
         }
     }
+}
+
+fn is_ignorable_callback_error(error: &ExporterError) -> bool {
+    matches!(
+        error,
+        ExporterError::StateMismatch
+            | ExporterError::MissingCallbackParameter(_)
+            | ExporterError::DuplicateCallbackParameter(_)
+            | ExporterError::Callback(_)
+    )
 }
 
 async fn read_request_line(stream: &mut tokio::net::TcpStream) -> Result<String> {
@@ -227,7 +257,10 @@ async fn read_request_line(stream: &mut tokio::net::TcpStream) -> Result<String>
     Ok(line)
 }
 
-async fn respond(stream: &mut tokio::net::TcpStream, status: u16, message: &str) -> Result<()> {
+/// Answers a callback connection on a best-effort basis. Browsers, favicon
+/// probes, and port scanners routinely close before the reply is read, and a
+/// broken pipe on an unrelated request must not abort the OAuth flow.
+async fn respond(stream: &mut tokio::net::TcpStream, status: u16, message: &str) {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -244,9 +277,8 @@ async fn respond(stream: &mut tokio::net::TcpStream, status: u16, message: &str)
         "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(response.as_bytes()).await?;
-    stream.flush().await?;
-    Ok(())
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.flush().await;
 }
 
 fn escape_html(value: &str) -> String {
@@ -293,16 +325,18 @@ fn parse_callback_query(query: &str, expected_state: &str) -> Result<String> {
         }
     }
 
+    // The state proves this response belongs to the flow we started. Validate
+    // it before trusting any parameter, including an error from Zoom.
+    let state = state.ok_or(ExporterError::MissingCallbackParameter("state"))?;
+    if !constant_time_eq(&state, expected_state) {
+        return Err(ExporterError::StateMismatch);
+    }
     if let Some(error) = error {
         let message = match error_description {
             Some(description) if !description.is_empty() => format!("{error}: {description}"),
             _ => error,
         };
         return Err(ExporterError::AuthorizationDenied(message));
-    }
-    let state = state.ok_or(ExporterError::MissingCallbackParameter("state"))?;
-    if !constant_time_eq(&state, expected_state) {
-        return Err(ExporterError::StateMismatch);
     }
     code.ok_or(ExporterError::MissingCallbackParameter("code"))
 }
@@ -442,8 +476,7 @@ fn require_expires_in(value: Option<i64>) -> Result<i64> {
 
 fn validate_api_url(api_url: &str) -> Result<String> {
     let parsed = Url::parse(api_url)?;
-    let loopback = matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "::1"));
-    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
+    if !crate::http::is_secure_or_loopback(&parsed) {
         return Err(ExporterError::InvalidTokenResponse(format!(
             "Zoom api_url must use HTTPS (HTTP is accepted only for loopback test servers): {api_url}"
         )));
@@ -593,7 +626,7 @@ async fn post_token(
         .send()
         .await?;
     let status = response.status().as_u16();
-    let text = response.text().await?;
+    let text = read_body_limited(response).await?;
     if !(200..300).contains(&status) {
         return Err(token_error(status, &text, refresh));
     }
@@ -605,13 +638,32 @@ async fn post_token(
 }
 
 fn token_error(status: u16, body: &str, refresh: bool) -> ExporterError {
-    let body = truncate_for_error(body);
+    let body = redact_token_body(body);
     if refresh && (status == 400 || status == 401) && is_invalid_grant(&body) {
         return ExporterError::ReauthRequired(format!(
             "Zoom rejected the refresh token (HTTP {status}): {body}"
         ));
     }
     ExporterError::TokenEndpoint { status, body }
+}
+
+/// Token error bodies are short, but a provider may echo token values. Parse
+/// JSON when possible and blank the secret fields before truncating.
+fn redact_token_body(body: &str) -> String {
+    if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(body.trim()) {
+        if let Some(object) = value.as_object_mut() {
+            for key in ["access_token", "refresh_token"] {
+                if object.contains_key(key) {
+                    object.insert(
+                        key.to_owned(),
+                        serde_json::Value::String("<redacted>".into()),
+                    );
+                }
+            }
+        }
+        return truncate_for_error(&value.to_string());
+    }
+    truncate_for_error(body)
 }
 
 fn is_invalid_grant(body: &str) -> bool {
@@ -854,7 +906,7 @@ pub async fn fetch_identity(
         .send()
         .await?;
     let status = response.status().as_u16();
-    let text = response.text().await?;
+    let text = read_body_limited(response).await?;
     if !(200..300).contains(&status) {
         return Err(ExporterError::ApiEndpoint {
             status,
@@ -866,6 +918,29 @@ pub async fn fetch_identity(
         ExporterError::InvalidTokenResponse(format!("Zoom user response is invalid JSON: {error}"))
     })?;
     ZoomIdentity::from_user_json(&value)
+}
+
+/// Reads a JSON response body with a hard size cap so a misbehaving provider
+/// cannot grow memory without bound. The body never appears in error text.
+async fn read_body_limited(mut response: reqwest::Response) -> Result<String> {
+    if let Some(length) = response.content_length() {
+        if length > MAX_RESPONSE_BYTES as u64 {
+            return Err(ExporterError::Message(format!(
+                "response body is too large ({length} bytes; limit {MAX_RESPONSE_BYTES})"
+            )));
+        }
+    }
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(ExporterError::Message(format!(
+                "response body exceeded the {MAX_RESPONSE_BYTES}-byte limit"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body)
+        .map_err(|error| ExporterError::Message(format!("response body is not UTF-8: {error}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -1123,7 +1198,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn callback_rejects_state_mismatch() {
+    async fn callback_ignores_a_spoofed_state_and_accepts_the_real_callback() {
         let callback = LoopbackCallback::bind().await.unwrap();
         let port = callback.port();
         let wait = tokio::spawn(async move {
@@ -1132,12 +1207,12 @@ mod tests {
                 .await
         });
         send_callback(port, "/callback?code=code-1&state=wrong").await;
-        let error = wait.await.unwrap().unwrap_err();
-        assert!(matches!(error, ExporterError::StateMismatch));
+        send_callback(port, "/callback?code=code-1&state=expected").await;
+        assert_eq!(wait.await.unwrap().unwrap(), "code-1");
     }
 
     #[tokio::test]
-    async fn callback_rejects_duplicate_parameters() {
+    async fn callback_ignores_duplicate_parameters_and_keeps_waiting() {
         let callback = LoopbackCallback::bind().await.unwrap();
         let port = callback.port();
         let wait = tokio::spawn(async move {
@@ -1146,15 +1221,27 @@ mod tests {
                 .await
         });
         send_callback(port, "/callback?code=one&code=two&state=state-1").await;
-        let error = wait.await.unwrap().unwrap_err();
-        assert!(matches!(
-            error,
-            ExporterError::DuplicateCallbackParameter("code")
-        ));
+        send_callback(port, "/callback?code=code-1&state=state-1").await;
+        assert_eq!(wait.await.unwrap().unwrap(), "code-1");
     }
 
     #[tokio::test]
-    async fn callback_rejects_missing_parameters() {
+    async fn callback_ignores_an_error_with_a_mismatched_state() {
+        let callback = LoopbackCallback::bind().await.unwrap();
+        let port = callback.port();
+        let wait = tokio::spawn(async move {
+            callback
+                .wait_for_code("state-1", Duration::from_secs(5))
+                .await
+        });
+        // A denial from a different flow (or a spoof) must not end this login.
+        send_callback(port, "/callback?error=access_denied&state=other").await;
+        send_callback(port, "/callback?code=code-1&state=state-1").await;
+        assert_eq!(wait.await.unwrap().unwrap(), "code-1");
+    }
+
+    #[tokio::test]
+    async fn callback_ignores_missing_code_and_keeps_waiting() {
         let callback = LoopbackCallback::bind().await.unwrap();
         let port = callback.port();
         let wait = tokio::spawn(async move {
@@ -1163,11 +1250,8 @@ mod tests {
                 .await
         });
         send_callback(port, "/callback?state=state-1").await;
-        let error = wait.await.unwrap().unwrap_err();
-        assert!(matches!(
-            error,
-            ExporterError::MissingCallbackParameter("code")
-        ));
+        send_callback(port, "/callback?code=code-1&state=state-1").await;
+        assert_eq!(wait.await.unwrap().unwrap(), "code-1");
     }
 
     #[tokio::test]
@@ -1580,6 +1664,29 @@ mod tests {
     }
 
     #[test]
+    fn pkce_debug_output_redacts_the_verifier() {
+        let pkce = generate_pkce().expect("pkce");
+        let debug = format!("{pkce:?}");
+        assert!(!debug.contains(&pkce.verifier));
+        assert!(debug.contains(&pkce.challenge));
+        assert!(debug.contains("<redacted>"));
+    }
+
+    #[test]
+    fn token_error_body_redacts_echoed_token_values() {
+        let error = token_error(
+            401,
+            r#"{"access_token":"secret-access","refresh_token":"secret-refresh","error":"invalid_client"}"#,
+            false,
+        );
+        let text = error.to_string();
+        assert!(!text.contains("secret-access"));
+        assert!(!text.contains("secret-refresh"));
+        assert!(text.contains("invalid_client"));
+        assert!(text.contains("<redacted>"));
+    }
+
+    #[test]
     fn token_bundle_json_has_no_client_secret() {
         let bundle = bundle("access-1", "refresh-1", Utc::now());
         let json = serde_json::to_string(&bundle).unwrap();
@@ -1642,6 +1749,54 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].target, "/v2/users/me");
         assert!(!requests[0].target.contains("/v2/v2"));
+        server.shutdown().await;
+    }
+
+    #[test]
+    fn api_url_accepts_https_and_loopback_ipv6_but_rejects_plain_http() {
+        assert_eq!(
+            validate_api_url("https://api.zoom.us/").unwrap(),
+            "https://api.zoom.us"
+        );
+        assert_eq!(
+            validate_api_url("http://[::1]:8080").unwrap(),
+            "http://[::1]:8080"
+        );
+        assert_eq!(
+            validate_api_url("http://127.0.0.1:9").unwrap(),
+            "http://127.0.0.1:9"
+        );
+        assert!(validate_api_url("http://api.zoom.us").is_err());
+    }
+
+    #[tokio::test]
+    async fn oversized_token_response_is_rejected_before_parsing() {
+        let huge = format!("{{\"padding\":\"{}\"}}", "x".repeat(MAX_RESPONSE_BYTES + 1));
+        let server = TestServer::start(vec![TestResponse::new(200, huge)]).await;
+        let error = post_token(
+            &reqwest::Client::new(),
+            &server.base_url(),
+            &[("grant_type", "authorization_code")],
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("too large")
+                || error.to_string().contains(&MAX_RESPONSE_BYTES.to_string()),
+            "unexpected error: {error}"
+        );
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn oversized_identity_response_is_rejected() {
+        let huge = format!("{{\"padding\":\"{}\"}}", "x".repeat(MAX_RESPONSE_BYTES + 1));
+        let server = TestServer::start(vec![TestResponse::new(200, huge)]).await;
+        let error = fetch_identity(&reqwest::Client::new(), &server.base_url(), "token")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(&MAX_RESPONSE_BYTES.to_string()));
         server.shutdown().await;
     }
 

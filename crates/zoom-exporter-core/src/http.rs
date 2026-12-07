@@ -76,6 +76,18 @@ pub fn validate_download_url(value: &str) -> Result<Url> {
     Ok(url)
 }
 
+/// Parses a configured endpoint URL. HTTPS is accepted anywhere; plain HTTP is
+/// accepted only for loopback hosts, which keeps local mock servers usable.
+pub fn parse_secure_url(value: &str) -> Result<Url> {
+    let url = Url::parse(value).map_err(|error| ExporterError::Url(error.to_string()))?;
+    if !is_secure_or_loopback(&url) {
+        return Err(ExporterError::Url(format!(
+            "URL must use HTTPS (HTTP is allowed only for loopback hosts): {value}"
+        )));
+    }
+    Ok(url)
+}
+
 fn redirect_is_allowed(previous: &[Url], next: &Url) -> bool {
     if !is_secure_or_loopback(next) {
         return false;
