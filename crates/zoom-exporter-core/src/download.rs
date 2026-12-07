@@ -203,15 +203,62 @@ fn same_volume_paths(first: &Path, second: &Path) -> Result<bool> {
 
 #[cfg(windows)]
 fn same_volume_paths(first: &Path, second: &Path) -> Result<bool> {
-    use std::os::windows::fs::MetadataExt;
-    let first_meta = std::fs::metadata(first)?;
-    let second_meta = std::fs::metadata(second)?;
-    Ok(first_meta.volume_serial_number() == second_meta.volume_serial_number())
+    // `MetadataExt::volume_serial_number` is unavailable on older toolchains
+    // and reports no useful identity for some network shares. Canonicalize to
+    // the extended-length form and compare the stable volume prefix instead.
+    let first = std::fs::canonicalize(first)?;
+    let second = std::fs::canonicalize(second)?;
+    let first_key = windows_volume_key(&first.to_string_lossy());
+    let second_key = windows_volume_key(&second.to_string_lossy());
+    Ok(first_key.is_some() && first_key == second_key)
 }
 
 #[cfg(not(any(unix, windows)))]
 fn same_volume_paths(_first: &Path, _second: &Path) -> Result<bool> {
     Ok(false)
+}
+
+/// Returns a stable identity for the Windows volume named by a path prefix.
+///
+/// The parser accepts drive-letter paths, UNC shares, the `\\?\` and `\\.\`
+/// namespaces, and volume-GUID paths. It is intentionally pure so it can be
+/// unit-tested on non-Windows hosts.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_volume_key(path: &str) -> Option<String> {
+    let lower = path.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix(r"\\?\unc\") {
+        return unc_key(rest);
+    }
+    if let Some(rest) = lower.strip_prefix(r"\\.\") {
+        return drive_key(rest);
+    }
+    if let Some(rest) = lower.strip_prefix(r"\\?\") {
+        if let Some(volume) = rest.strip_prefix("volume{") {
+            let end = volume.find('}')?;
+            return Some(format!(r"\\?\volume{{{}}}", &volume[..end]));
+        }
+        return drive_key(rest);
+    }
+    if let Some(rest) = lower.strip_prefix(r"\\") {
+        return unc_key(rest);
+    }
+    drive_key(&lower)
+}
+
+fn drive_key(path: &str) -> Option<String> {
+    let mut chars = path.chars();
+    let drive = chars.next()?;
+    if !drive.is_ascii_alphabetic() || chars.next() != Some(':') {
+        return None;
+    }
+    Some(format!("{}:", drive.to_ascii_lowercase()))
+}
+
+fn unc_key(path: &str) -> Option<String> {
+    let mut parts = path.split('\\').filter(|part| !part.is_empty());
+    let server = parts.next()?;
+    let share = parts.next()?;
+    Some(format!(r"\\{server}\{share}"))
 }
 
 /// The space required for a download. A local-folder destination on the same
@@ -1794,6 +1841,45 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(paused, ExporterError::DiskSpacePaused { .. }));
+    }
+
+    #[test]
+    fn windows_volume_identity_uses_stable_path_prefixes() {
+        assert_eq!(windows_volume_key(r"C:\Users\Ada"), Some("c:".into()));
+        assert_eq!(windows_volume_key(r"\\?\C:\Users\Ada"), Some("c:".into()));
+        assert_eq!(windows_volume_key(r"\\.\C:\Users\Ada"), Some("c:".into()));
+        assert_eq!(windows_volume_key(r"c:/Users/Ada"), Some("c:".into()));
+        assert_eq!(
+            windows_volume_key(r"\\Server\Share\folder"),
+            Some(r"\\server\share".into())
+        );
+        assert_eq!(
+            windows_volume_key(r"\\?\UNC\Server\Share\folder"),
+            Some(r"\\server\share".into())
+        );
+        assert_eq!(
+            windows_volume_key(r"\\?\Volume{ABC-123}\folder"),
+            Some(r"\\?\volume{abc-123}".into())
+        );
+        assert_eq!(windows_volume_key(r"relative\path"), None);
+        assert_eq!(windows_volume_key(r"\\server-only"), None);
+    }
+
+    #[test]
+    fn windows_volume_comparison_distinguishes_drives_and_shares() {
+        assert_eq!(
+            windows_volume_key(r"C:\one"),
+            windows_volume_key(r"\\?\C:\two")
+        );
+        assert_ne!(windows_volume_key(r"C:\one"), windows_volume_key(r"D:\two"));
+        assert_eq!(
+            windows_volume_key(r"\\srv\share\one"),
+            windows_volume_key(r"\\?\UNC\SRV\SHARE\two")
+        );
+        assert_ne!(
+            windows_volume_key(r"\\srv\share\one"),
+            windows_volume_key(r"\\srv\other\two")
+        );
     }
 
     #[test]
