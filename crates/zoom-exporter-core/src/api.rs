@@ -85,21 +85,35 @@ impl ZoomApi {
         }
     }
 
-    async fn proactive_wait(&self) {
+    async fn proactive_wait(&self) -> Result<()> {
         let snapshot = match self.last_rate_limit() {
             Some(snapshot) => snapshot,
-            None => return,
+            None => return Ok(()),
         };
-        if let Some(until) = snapshot.proactive_wait(Utc::now(), self.retry.max_inline_wait) {
+        let now = Utc::now();
+        // A persisted daily quota that is exhausted until a far-away reset
+        // pauses the run before it spends another request on a known 429.
+        if snapshot.is_daily() && snapshot.remaining == Some(0) {
+            if let Some(until) = snapshot.reset_at.filter(|value| *value > now) {
+                if until > now + chrono_duration(self.retry.max_inline_wait) {
+                    return Err(ExporterError::RateLimitedUntil {
+                        until,
+                        snapshot: Box::new(snapshot),
+                    });
+                }
+            }
+        }
+        if let Some(until) = snapshot.proactive_wait(now, self.retry.max_inline_wait) {
             sleep_until(until).await;
         }
+        Ok(())
     }
 
     async fn execute(&self, path_and_query: &str) -> Result<RawResponse> {
         let mut last_transport_error: Option<ExporterError> = None;
 
         for attempt in 1..=self.retry.max_attempts.max(1) {
-            self.proactive_wait().await;
+            self.proactive_wait().await?;
             let gate = self.gate.lock().await;
             let http = self.http.clone();
             let tokens = self.tokens.clone();
@@ -154,7 +168,9 @@ impl ZoomApi {
                         429 => {
                             let now = Utc::now();
                             if let Some(until) = snapshot.wait_until(now) {
-                                if until > now + chrono_duration(self.retry.max_inline_wait) {
+                                if until > now + chrono_duration(self.retry.max_inline_wait)
+                                    || attempt >= self.retry.max_attempts.max(1)
+                                {
                                     return Err(ExporterError::RateLimitedUntil {
                                         until,
                                         snapshot: Box::new(snapshot),
@@ -757,6 +773,55 @@ mod tests {
             other => panic!("expected rate-limited pause, got {other:?}"),
         }
         assert_eq!(server.requests().len(), 1);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn final_attempt_429_returns_rate_limited_until() {
+        let server = TestServer::start(vec![
+            TestResponse::json(429, &json!({"code": 429})).with_header("retry-after", "1")
+        ])
+        .await;
+        let retry = RetryPolicy {
+            max_attempts: 1,
+            base_delay: Duration::from_millis(10),
+            max_delay: Duration::from_millis(50),
+            max_inline_wait: Duration::from_secs(5),
+            jitter: false,
+        };
+        let (api, _store) = test_api(&server, retry).await;
+        let error = api.get_identity().await.unwrap_err();
+        match error {
+            ExporterError::RateLimitedUntil { until, .. } => assert!(until > Utc::now()),
+            other => panic!("expected rate-limited pause, got {other:?}"),
+        }
+        assert_eq!(server.requests().len(), 1);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn persisted_daily_limit_pauses_before_requesting() {
+        let server = TestServer::start(vec![TestResponse::json(200, &identity_json())]).await;
+        let (api, _store) = test_api(&server, test_retry()).await;
+        let now = Utc::now();
+        api.seed_rate_limit(RateLimitSnapshot {
+            category: Some("heavy".into()),
+            limit_type: Some("Daily".into()),
+            limit: Some(100),
+            remaining: Some(0),
+            reset_at: Some(now + ChronoDuration::hours(2)),
+            retry_after: None,
+            observed_at: Some(now),
+        });
+        let error = api.get_identity().await.unwrap_err();
+        match error {
+            ExporterError::RateLimitedUntil { snapshot, until } => {
+                assert!(snapshot.is_daily());
+                assert!(until > now);
+            }
+            other => panic!("expected persisted daily pause, got {other:?}"),
+        }
+        assert_eq!(server.requests().len(), 0);
         server.shutdown().await;
     }
 
