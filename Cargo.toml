@@ -17,8 +17,8 @@ license = "MIT"
 
 [workspace.dependencies]
 # Shared core reuse, pinned to a public uploader revision.
-zoom-recording-core = { git = "https://github.com/nimbuswhaledotcom/zoom-local-recording-uploader.git", rev = "55c8b2230cfef1e07045b5861775504e18e6f201" }
-zoom-uploader-agent = { git = "https://github.com/nimbuswhaledotcom/zoom-local-recording-uploader.git", rev = "55c8b2230cfef1e07045b5861775504e18e6f201" }
+zoom-recording-core = { git = "https://github.com/nimbuswhaledotcom/zoom-local-recording-uploader.git", rev = "ecb645a6525e1818d97a82cadab2ac5777f74fe1" }
+zoom-uploader-agent = { git = "https://github.com/nimbuswhaledotcom/zoom-local-recording-uploader.git", rev = "ecb645a6525e1818d97a82cadab2ac5777f74fe1" }
 
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs", "io-util", "net", "signal"] }
 serde = { version = "1", features = ["derive"] }

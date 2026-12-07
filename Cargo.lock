@@ -6042,7 +6042,7 @@ dependencies = [
 [[package]]
 name = "zoom-recording-core"
 version = "0.1.0"
-source = "git+https://github.com/nimbuswhaledotcom/zoom-local-recording-uploader.git?rev=55c8b2230cfef1e07045b5861775504e18e6f201#55c8b2230cfef1e07045b5861775504e18e6f201"
+source = "git+https://github.com/nimbuswhaledotcom/zoom-local-recording-uploader.git?rev=ecb645a6525e1818d97a82cadab2ac5777f74fe1#ecb645a6525e1818d97a82cadab2ac5777f74fe1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6070,7 +6070,7 @@ dependencies = [
 [[package]]
 name = "zoom-uploader-agent"
 version = "0.1.0"
-source = "git+https://github.com/nimbuswhaledotcom/zoom-local-recording-uploader.git?rev=55c8b2230cfef1e07045b5861775504e18e6f201#55c8b2230cfef1e07045b5861775504e18e6f201"
+source = "git+https://github.com/nimbuswhaledotcom/zoom-local-recording-uploader.git?rev=ecb645a6525e1818d97a82cadab2ac5777f74fe1#ecb645a6525e1818d97a82cadab2ac5777f74fe1"
 dependencies = [
  "dirs 6.0.0",
  "keyring",
