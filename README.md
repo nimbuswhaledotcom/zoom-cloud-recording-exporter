@@ -37,7 +37,7 @@ Architecture and binding constraints are in
 crates/zoom-exporter-core/     headless OAuth, Zoom API, enumeration, downloads, exporter state
 crates/zoom-exporter-agent/    headless CLI and provider/keychain adapters
 crates/zoom-cloud-exporter/    Tauri v2 desktop shell; excluded from default-members
-index.html, src/               static desktop UI, copied to dist by CI
+src/                           static desktop UI (index.html, main.js, styles.css)
 docs/                          architecture, MVP plan, acceptance evidence
 .github/workflows/ci.yml       three-OS fmt, clippy, headless tests, non-publishing Tauri build
 ```
@@ -85,18 +85,15 @@ The MVP has no packaged installer yet; build from source.
    cargo install tauri-cli --version '^2' --locked
    ```
 
-4. Copy the static UI into `dist`, then build the desktop app from the shell crate. The CI workflow
-   performs the copy automatically:
+4. Build the desktop app from the shell crate. The static UI in `src/` is bundled directly; there is
+   no separate frontend build step:
 
    ```bash
-   mkdir -p dist
-   cp index.html dist/index.html
-   cp -R src dist/src
    cd crates/zoom-cloud-exporter
    cargo tauri build
    ```
 
-   Use `cargo tauri build --debug --no-bundle` for the same non-publishing debug build CI runs.
+   Use `cargo tauri build --debug --no-bundle` for a faster debug build that skips installers.
 5. Build the headless CLI from the workspace root:
 
    ```bash
