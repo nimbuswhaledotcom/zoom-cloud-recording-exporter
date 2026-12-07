@@ -172,7 +172,11 @@ impl<'a> SyncEngine<'a> {
                 pause_reason = Some(reason.to_owned());
                 break;
             }
+            // Remove staging copies from earlier batches whose manifests were
+            // published, keeping disk use bounded to roughly one meeting.
+            self.cleanup_manifested_staging(account_id).await?;
             report.meetings += 1;
+            let enqueued_before = report.assets_enqueued;
             match self.stage_meeting(account_id, meeting, &mut report).await {
                 Ok(Some(reason)) => {
                     pause_reason = Some(reason);
@@ -181,6 +185,18 @@ impl<'a> SyncEngine<'a> {
                 Ok(None) => {}
                 Err(error) => return Err(error),
             }
+            // Upload this meeting's staged assets before downloading the next
+            // meeting, bounding staging disk use and making progress durable.
+            if report.assets_enqueued > enqueued_before {
+                self.run_batch(account_id, &mut report).await?;
+            }
+        }
+
+        // Flush anything already enqueued before a pause, and process jobs
+        // that were waiting in the shared ledger from earlier runs.
+        self.run_batch(account_id, &mut report).await?;
+        if pause_reason.is_none() && self.control.cancelled() {
+            pause_reason = Some("sync cancelled by user".to_owned());
         }
 
         if let Some(reason) = pause_reason {
@@ -188,13 +204,38 @@ impl<'a> SyncEngine<'a> {
             let _ = self
                 .db
                 .record_event(account_id, "warn", "sync_paused", Some(&reason));
-            return Ok(report);
         }
-
-        report.core = self.run_core_queue(account_id).await?;
-        self.invalidate_destination_caches().await;
-        self.reconcile_manifested(account_id, &mut report).await?;
         Ok(report)
+    }
+
+    async fn run_batch(&self, account_id: &str, report: &mut SyncReport) -> Result<()> {
+        let batch = self.run_core_queue(account_id).await?;
+        merge_run_report(&mut report.core, batch);
+        self.invalidate_destination_caches().await;
+        self.reconcile_manifested(account_id, report).await?;
+        Ok(())
+    }
+
+    /// Removes final staging copies for jobs whose manifest has been published.
+    /// Interrupted and queued jobs keep their staging files for resume.
+    async fn cleanup_manifested_staging(&self, account_id: &str) -> Result<usize> {
+        let mut removed = 0usize;
+        for job in self.db.download_jobs(account_id)? {
+            if job.destination_id != self.destination.id || job.phase != DownloadPhase::Manifested {
+                continue;
+            }
+            let Some(path) = job.staging_path else {
+                continue;
+            };
+            if path.extension().and_then(|value| value.to_str()) == Some("part") {
+                continue;
+            }
+            if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+                tokio::fs::remove_file(&path).await?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     async fn stage_meeting(
@@ -962,6 +1003,14 @@ impl<'a> SyncEngine<'a> {
             .verified_jobs(&self.destination.id, VERIFIED_JOBS_SCAN_LIMIT)?;
         Ok(verified.iter().any(|record| record.asset.id == asset_id))
     }
+}
+
+fn merge_run_report(total: &mut RunReport, batch: RunReport) {
+    total.processed += batch.processed;
+    total.verified += batch.verified;
+    total.manifested += batch.manifested;
+    total.failed += batch.failed;
+    total.stopped += batch.stopped;
 }
 
 #[derive(Debug, Clone)]
@@ -2670,6 +2719,65 @@ mod tests {
         assert_eq!(report.downloads_completed, 0);
         assert_eq!(download_server.requests().len(), 1);
 
+        download_server.shutdown().await;
+        api_server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn per_meeting_batch_flushes_uploads_before_a_rate_limit_pause() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let staging_root = temp.path().join("staging");
+        let db_path = temp.path().join("exporter.sqlite3");
+        let fixture = payload();
+        let start = start_time();
+        let download_server = TestServer::start(vec![
+            TestResponse::new(200, fixture.clone()).with_header("etag", "\"etag-1\""),
+            TestResponse::new(429, b"slow down".to_vec())
+                .with_header("retry-after", "3600")
+                .with_header("x-ratelimit-type", "Daily")
+                .with_header("x-ratelimit-remaining", "0"),
+        ])
+        .await;
+        let first_url = format!("{}/download/one?token=signed", download_server.base_url());
+        let second_url = format!("{}/download/two?token=signed", download_server.base_url());
+        let api_server = TestServer::start(Vec::new()).await;
+        let tokens = test_tokens(&api_server.base_url());
+        let api = ZoomApi::new(tokens.clone(), Client::new(), test_retry());
+        let downloader = Downloader::new(tokens).expect("downloader builds");
+        let db = ExporterDb::open(&db_path).expect("exporter database");
+        let cloud = Arc::new(FakeCloudDestination::new());
+        let destination = destination_config(&temp.path().join("destination"));
+        let ledger = Arc::new(Ledger::in_memory().expect("in-memory ledger"));
+        let mut review = review("meeting-1", "file-1", first_url, fixture.len(), start);
+        let second = review("meeting-2", "file-2", second_url, fixture.len(), start);
+        review.meetings.extend(second.meetings);
+
+        let report = {
+            let engine = SyncEngine::new(
+                &db,
+                ledger,
+                cloud.clone(),
+                destination.clone(),
+                &api,
+                &downloader,
+                &PlentyOfSpace,
+                staging_root,
+                None,
+            );
+            engine
+                .sync_review("account-1", &review)
+                .await
+                .expect("pause after the first meeting's batch is reported")
+        };
+        assert!(report.paused.as_deref().unwrap().contains("rate limit"));
+        assert_eq!(report.downloads_completed, 1);
+        assert!(report.core.processed >= 1);
+        assert!(report.core.manifested >= 1);
+        assert!(cloud.uploads() >= 1);
+        let manifest_path =
+            metadata_paths("meeting-1", Some(start), epoch_for_test()).manifest_path;
+        assert!(cloud.object(&manifest_path).is_some());
+        assert_eq!(download_server.requests().len(), 2);
         download_server.shutdown().await;
         api_server.shutdown().await;
     }
