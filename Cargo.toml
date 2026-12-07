@@ -16,10 +16,9 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-# Shared core reuse. The uploader workspace has no git remote yet; local development
-# uses this sibling path dependency. See docs/ARCHITECTURE.md for the migration plan.
-zoom-recording-core = { path = "../../zoom-local-recording-uploader/local-uploader-build/crates/zoom-recording-core" }
-zoom-uploader-agent = { path = "../../zoom-local-recording-uploader/local-uploader-build/crates/zoom-uploader-agent" }
+# Shared core reuse, pinned to a public uploader revision.
+zoom-recording-core = { git = "https://github.com/nimbuswhaledotcom/zoom-local-recording-uploader.git", rev = "55c8b2230cfef1e07045b5861775504e18e6f201" }
+zoom-uploader-agent = { git = "https://github.com/nimbuswhaledotcom/zoom-local-recording-uploader.git", rev = "55c8b2230cfef1e07045b5861775504e18e6f201" }
 
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs", "io-util", "net", "signal"] }
 serde = { version = "1", features = ["derive"] }
