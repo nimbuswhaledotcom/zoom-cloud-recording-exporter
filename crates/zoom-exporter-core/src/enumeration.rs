@@ -5,6 +5,8 @@
 //! ledger remains authoritative for upload verification and manifest state.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
@@ -15,6 +17,7 @@ use crate::model::{
     classify_file, DateRange, EnumerationReview, FileAvailability, ItemFailure, MeetingListEntry,
     MeetingReview, ReviewFile,
 };
+use crate::sync::{NoopSyncControl, SyncControl};
 
 /// Rate-limit state is scoped to the authenticated user's recording-list
 /// endpoint. Zoom rate limits are shared across apps on the account.
@@ -37,11 +40,23 @@ enum MeetingOutcome {
 pub struct EnumerationEngine<'a> {
     api: &'a ZoomApi,
     db: &'a ExporterDb,
+    control: Arc<dyn SyncControl>,
 }
 
 impl<'a> EnumerationEngine<'a> {
     pub fn new(api: &'a ZoomApi, db: &'a ExporterDb) -> Self {
-        Self { api, db }
+        Self {
+            api,
+            db,
+            control: Arc::new(NoopSyncControl),
+        }
+    }
+
+    /// Adds cooperative pause/cancel control. Pauses wait; cancellation stops
+    /// enumeration and returns the partial review flagged as paused.
+    pub fn with_control(mut self, control: Arc<dyn SyncControl>) -> Self {
+        self.control = control;
+        self
     }
 
     pub async fn run(&self, account_id: &str, requested: DateRange) -> Result<EnumerationReview> {
@@ -67,6 +82,7 @@ impl<'a> EnumerationEngine<'a> {
             empty_message: None,
             item_failures: Vec::new(),
             rate_limited_until: None,
+            paused: None,
         };
         let mut seen_meetings: HashSet<String> = HashSet::new();
         let mut pending: VecDeque<(DateRange, u32)> = requested
@@ -77,6 +93,10 @@ impl<'a> EnumerationEngine<'a> {
         let mut paused_until: Option<DateTime<Utc>> = None;
 
         'windows: while let Some((window, split_depth)) = pending.pop_front() {
+            self.wait_while_paused().await;
+            if self.control.cancelled() {
+                return self.cancelled_review(account_id, run_id, &window, review);
+            }
             review.effective_windows.push(window.clone());
             let mut next_page_token: Option<String> = None;
             let mut used_tokens: HashSet<String> = HashSet::new();
@@ -85,6 +105,10 @@ impl<'a> EnumerationEngine<'a> {
             let mut window_seen: HashSet<String> = HashSet::new();
 
             loop {
+                self.wait_while_paused().await;
+                if self.control.cancelled() {
+                    return self.cancelled_review(account_id, run_id, &window, review);
+                }
                 let page_result = self
                     .api
                     .list_user_recordings_page(&window, next_page_token.as_deref())
@@ -181,6 +205,10 @@ impl<'a> EnumerationEngine<'a> {
             }
 
             for entry in window_entries {
+                self.wait_while_paused().await;
+                if self.control.cancelled() {
+                    return self.cancelled_review(account_id, run_id, &window, review);
+                }
                 if !seen_meetings.insert(entry.meeting.meeting_uuid.clone()) {
                     continue;
                 }
@@ -354,6 +382,31 @@ impl<'a> EnumerationEngine<'a> {
             self.db.save_rate_limit(RATE_LIMIT_SCOPE, &snapshot)?;
         }
         Ok(())
+    }
+
+    async fn wait_while_paused(&self) {
+        while self.control.paused() && !self.control.cancelled() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn cancelled_review(
+        &self,
+        account_id: &str,
+        run_id: i64,
+        window: &DateRange,
+        mut review: EnumerationReview,
+    ) -> Result<EnumerationReview> {
+        review.paused = Some("sync cancelled by user".into());
+        self.db.record_sync_window(account_id, window, "paused")?;
+        self.db.finish_sync_run(run_id, "paused", false)?;
+        let _ = self.db.record_event(
+            account_id,
+            "warn",
+            "enumeration_paused",
+            Some("sync cancelled by user"),
+        );
+        Ok(review)
     }
 }
 
@@ -749,5 +802,4 @@ mod tests {
         assert_eq!(db.failed_files("account-1").unwrap().len(), 1);
         server.shutdown().await;
     }
-
 }

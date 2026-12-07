@@ -257,6 +257,7 @@ pub struct ReviewView {
     pub empty: bool,
     pub empty_message: Option<String>,
     pub rate_limited_until: Option<DateTime<Utc>>,
+    pub paused: Option<String>,
     pub meetings: Vec<MeetingView>,
     pub item_failures: Vec<ItemFailureView>,
 }
@@ -269,6 +270,7 @@ impl From<&EnumerationReview> for ReviewView {
             empty: review.empty,
             empty_message: review.empty_message.clone(),
             rate_limited_until: review.rate_limited_until,
+            paused: review.paused.clone(),
             meetings: review.meetings.iter().map(MeetingView::from).collect(),
             item_failures: review
                 .item_failures
@@ -324,6 +326,7 @@ pub struct TestDestinationReport {
 /// The production service. Every operation constructs the same non-secret
 /// configuration from the config file; tokens and destination credentials are
 /// read from the OS keychain on demand.
+#[derive(Debug)]
 struct SyncRunLock {
     _file: std::fs::File,
 }
@@ -461,6 +464,7 @@ impl ExporterService {
         let path = config.data_dir.join("sync.lock");
         let file = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&path)?;
@@ -622,6 +626,10 @@ impl ExporterService {
     /// review view. The signed download URLs stay inside the engine; the view
     /// only says whether Zoom supplied one.
     pub async fn enumerate(&self, range: DateRange) -> Result<ReviewView> {
+        let config = self.config_snapshot();
+        let destination = config.active_destination()?.clone();
+        destination_provider_with_resolver(&destination, self.resolver.as_ref())
+            .map_err(|error| augment_drive_error(&destination, error, &config))?;
         let db = self.open_db()?;
         let identity = self.require_identity(&db)?;
         let tokens = self.token_manager()?;
@@ -647,13 +655,14 @@ impl ExporterService {
         let tokens = self.token_manager()?;
         let api = ZoomApi::with_default_client(tokens.clone(), RetryPolicy::default())?;
         let review = EnumerationEngine::new(&api, &db)
+            .with_control(control.clone())
             .run(&identity.account_id, range.clone())
             .await?;
         let destination = config.active_destination()?.clone();
         let provider = destination_provider_with_resolver(&destination, self.resolver.as_ref())
             .map_err(|error| augment_drive_error(&destination, error, &config))?;
         let ledger = Arc::new(Ledger::open(config.core_ledger_path())?);
-        let downloader = Downloader::new(tokens)?;
+        let downloader = Downloader::new(tokens)?.with_control(control.clone());
         std::fs::create_dir_all(config.staging_root())?;
         let destination_root = local_destination_root(&destination);
         let engine = SyncEngine::new(
@@ -1154,6 +1163,16 @@ mod tests {
         )
         .expect("service builds");
         let first = service.acquire_sync_lock(&config).expect("first lock");
+        let ledger = Ledger::open(config.core_ledger_path()).expect("core ledger opens");
+        assert_ne!(
+            config.data_dir.join("sync.lock"),
+            ledger
+                .run_lock_path(&config.active_destination)
+                .expect("file ledger has a run lock path")
+        );
+        let core_lock = ledger
+            .acquire_run_lock(&config.active_destination)
+            .expect("core run lock is independent of the exporter lock");
         let error = service
             .acquire_sync_lock(&config)
             .expect_err("second lock is rejected");
@@ -1161,6 +1180,7 @@ mod tests {
             .to_string()
             .contains("another sync is already running"));
         drop(first);
+        drop(core_lock);
         let _second = service.acquire_sync_lock(&config).expect("lock released");
     }
 

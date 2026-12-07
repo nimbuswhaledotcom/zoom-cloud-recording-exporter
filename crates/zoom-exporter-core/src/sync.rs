@@ -20,6 +20,7 @@ use zoom_recording_core::ledger::{DestinationConfig, Ledger};
 use zoom_recording_core::manifest::{metadata_paths, MeetingManifest, MonthlyIndex};
 use zoom_recording_core::model::{AssetKind, MeetingRecord, RecordingAsset};
 use zoom_recording_core::queue::{QueueLimits, RunReport, UploadQueue};
+use zoom_recording_core::UploadJobStatus;
 
 use crate::api::ZoomApi;
 use crate::assets::{
@@ -44,6 +45,9 @@ const VERIFIED_JOBS_SCAN_LIMIT: usize = i64::MAX as usize;
 /// Upper bound on destination metadata objects (the monthly index and meeting
 /// manifests). A broken provider response must not grow memory without limit.
 const MAX_OBJECT_BYTES: u64 = 8 * 1024 * 1024;
+
+type ManifestCacheKey = (String, Option<DateTime<Utc>>);
+type ManifestCache = HashMap<ManifestCacheKey, Option<MeetingManifest>>;
 
 /// Cooperative run control supplied by the CLI or desktop shell. The exporter
 /// checks it between meetings and files, and mirrors it into the shared core
@@ -81,6 +85,9 @@ pub struct SyncReport {
     pub paused: Option<String>,
     pub failed_files: Vec<ItemFailure>,
     pub core: RunReport,
+    /// Staging files manifested by this sync pass, pending cleanup before the
+    /// next batch.
+    pub(crate) manifested_paths: Vec<PathBuf>,
 }
 
 /// Orchestrates exporter downloads and the shared core queue. The caller owns
@@ -98,7 +105,7 @@ pub struct SyncEngine<'a> {
     destination_root: Option<PathBuf>,
     control: Arc<dyn SyncControl>,
     index_cache: AsyncMutex<Option<Option<MonthlyIndex>>>,
-    manifest_cache: AsyncMutex<HashMap<(String, Option<DateTime<Utc>>), Option<MeetingManifest>>>,
+    manifest_cache: AsyncMutex<ManifestCache>,
 }
 
 impl<'a> SyncEngine<'a> {
@@ -165,6 +172,7 @@ impl<'a> SyncEngine<'a> {
 
         let mut report = SyncReport::default();
         let mut pause_reason: Option<String> = None;
+        let mut ran_batch = false;
 
         for meeting in &review.meetings {
             self.wait_while_control_paused().await;
@@ -174,7 +182,7 @@ impl<'a> SyncEngine<'a> {
             }
             // Remove staging copies from earlier batches whose manifests were
             // published, keeping disk use bounded to roughly one meeting.
-            self.cleanup_manifested_staging(account_id).await?;
+            self.cleanup_manifested_staging(&mut report).await?;
             report.meetings += 1;
             let enqueued_before = report.assets_enqueued;
             match self.stage_meeting(account_id, meeting, &mut report).await {
@@ -189,12 +197,16 @@ impl<'a> SyncEngine<'a> {
             // meeting, bounding staging disk use and making progress durable.
             if report.assets_enqueued > enqueued_before {
                 self.run_batch(account_id, &mut report).await?;
+                ran_batch = true;
             }
         }
 
-        // Flush anything already enqueued before a pause, and process jobs
-        // that were waiting in the shared ledger from earlier runs.
-        self.run_batch(account_id, &mut report).await?;
+        // If no meeting enqueued new assets, still process jobs waiting in the
+        // shared ledger from earlier runs. When a batch ran, the queue already
+        // drained them; running again would reset failed jobs' retry budgets.
+        if !ran_batch {
+            self.run_batch(account_id, &mut report).await?;
+        }
         if pause_reason.is_none() && self.control.cancelled() {
             pause_reason = Some("sync cancelled by user".to_owned());
         }
@@ -213,20 +225,65 @@ impl<'a> SyncEngine<'a> {
         merge_run_report(&mut report.core, batch);
         self.invalidate_destination_caches().await;
         self.reconcile_manifested(account_id, report).await?;
+        self.reconcile_core_failures(account_id, report).await?;
         Ok(())
     }
 
-    /// Removes final staging copies for jobs whose manifest has been published.
-    /// Interrupted and queued jobs keep their staging files for resume.
-    async fn cleanup_manifested_staging(&self, account_id: &str) -> Result<usize> {
-        let mut removed = 0usize;
-        for job in self.db.download_jobs(account_id)? {
-            if job.destination_id != self.destination.id || job.phase != DownloadPhase::Manifested {
-                continue;
+    /// Surfaces jobs that exhausted the shared queue's retry budget as failed
+    /// exporter items, instead of leaving them stuck in `CoreQueued` forever.
+    async fn reconcile_core_failures(
+        &self,
+        account_id: &str,
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        let core_jobs = self.ledger.jobs(&self.destination.id)?;
+        if !core_jobs
+            .iter()
+            .any(|job| job.status == UploadJobStatus::Failed)
+        {
+            return Ok(());
+        }
+        let records = self.db.download_jobs(account_id)?;
+        for core_job in core_jobs
+            .into_iter()
+            .filter(|job| job.status == UploadJobStatus::Failed)
+        {
+            let reason = core_job
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "shared upload failed".into());
+            for record in &records {
+                if record.destination_id != self.destination.id
+                    || record.asset_id.as_deref() != Some(core_job.asset_id.as_str())
+                    || record.phase != DownloadPhase::CoreQueued
+                {
+                    continue;
+                }
+                self.db.set_download_phase(
+                    account_id,
+                    &record.meeting_uuid,
+                    &record.zoom_file_id,
+                    &self.destination.id,
+                    DownloadPhase::Failed,
+                    Some(&reason),
+                    None,
+                )?;
+                report.failed_files.push(ItemFailure {
+                    meeting_uuid: record.meeting_uuid.clone(),
+                    zoom_file_id: Some(record.zoom_file_id.clone()),
+                    reason: reason.clone(),
+                });
             }
-            let Some(path) = job.staging_path else {
-                continue;
-            };
+        }
+        Ok(())
+    }
+
+    /// Removes staging copies manifested earlier in this sync pass. Interrupted
+    /// and queued jobs, and manifests from earlier runs, keep their staging
+    /// files for resume or for the caller's final cleanup.
+    async fn cleanup_manifested_staging(&self, report: &mut SyncReport) -> Result<usize> {
+        let mut removed = 0usize;
+        for path in std::mem::take(&mut report.manifested_paths) {
             if path.extension().and_then(|value| value.to_str()) == Some("part") {
                 continue;
             }
@@ -511,6 +568,9 @@ impl<'a> SyncEngine<'a> {
                 Err(error @ ExporterError::ReauthRequired(_)) => {
                     return Ok(Some(redacted_error_text(&error)));
                 }
+                Err(error @ ExporterError::ControlPaused(_)) => {
+                    return Ok(Some(error.to_string()));
+                }
                 Err(error) if error.is_permanently_unavailable() => {
                     let reason = redacted_error_text(&error);
                     let _ = self.db.set_download_phase(
@@ -686,6 +746,9 @@ impl<'a> SyncEngine<'a> {
                     None,
                 )?;
                 report.manifested += 1;
+                if let Some(path) = &job.staging_path {
+                    report.manifested_paths.push(path.clone());
+                }
                 let _ = self.db.record_event(
                     account_id,
                     "info",
@@ -1011,6 +1074,7 @@ fn merge_run_report(total: &mut RunReport, batch: RunReport) {
     total.manifested += batch.manifested;
     total.failed += batch.failed;
     total.stopped += batch.stopped;
+    total.failed_jobs += batch.failed_jobs;
 }
 
 #[derive(Debug, Clone)]
@@ -1143,12 +1207,13 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, HashSet};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::time::Duration;
     use zoom_recording_core::destinations::{
-        DestinationResult, PutResult, TestConnectionReport, UploadSession, UploadedPart,
+        DestinationFailure, DestinationResult, PutResult, TestConnectionReport, UploadSession,
+        UploadedPart,
     };
     use zoom_recording_core::ledger::{DestinationConfig, Ledger};
     use zoom_recording_core::manifest::{metadata_paths, MeetingManifest, MonthlyIndex};
@@ -1218,6 +1283,7 @@ mod tests {
         uploads: AtomicUsize,
         small_writes: AtomicUsize,
         reads: Mutex<BTreeMap<String, usize>>,
+        fail_uploads: AtomicBool,
     }
 
     impl FakeCloudDestination {
@@ -1228,6 +1294,7 @@ mod tests {
                 uploads: AtomicUsize::new(0),
                 small_writes: AtomicUsize::new(0),
                 reads: Mutex::new(BTreeMap::new()),
+                fail_uploads: AtomicBool::new(false),
             }
         }
 
@@ -1261,6 +1328,10 @@ mod tests {
                 .get(key)
                 .copied()
                 .unwrap_or(0)
+        }
+
+        fn fail_uploads(&self) {
+            self.fail_uploads.store(true, Ordering::SeqCst);
         }
     }
 
@@ -1326,6 +1397,11 @@ mod tests {
             _size: u64,
             resume_from: Option<u64>,
         ) -> DestinationResult<UploadSession> {
+            if self.fail_uploads.load(Ordering::SeqCst) {
+                return Err(DestinationFailure::permanent(
+                    "destination rejected the upload",
+                ));
+            }
             let mut partials = self.partials.lock().expect("fake cloud partials poisoned");
             if resume_from == Some(0) {
                 partials.remove(key);
@@ -1565,6 +1641,7 @@ mod tests {
             empty_message: None,
             item_failures: Vec::new(),
             rate_limited_until: None,
+            paused: None,
         }
     }
 
@@ -2778,6 +2855,55 @@ mod tests {
             metadata_paths("meeting-1", Some(start), epoch_for_test()).manifest_path;
         assert!(cloud.object(&manifest_path).is_some());
         assert_eq!(download_server.requests().len(), 2);
+        download_server.shutdown().await;
+        api_server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failed_core_upload_is_surfaced_as_a_failed_item() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let fixture = payload();
+        let start = start_time();
+        let download_server =
+            TestServer::start(vec![TestResponse::new(200, fixture.clone())]).await;
+        let download_url = format!("{}/download?token=signed", download_server.base_url());
+        let api_server = TestServer::start(Vec::new()).await;
+        let tokens = test_tokens(&api_server.base_url());
+        let api = ZoomApi::new(tokens.clone(), Client::new(), test_retry());
+        let downloader = Downloader::new(tokens).expect("downloader builds");
+        let db = ExporterDb::open(&temp.path().join("exporter.sqlite3")).expect("exporter db");
+        let cloud = Arc::new(FakeCloudDestination::new());
+        cloud.fail_uploads();
+        let destination = destination_config(&temp.path().join("destination"));
+        let ledger = Arc::new(Ledger::in_memory().expect("in-memory ledger"));
+        let review = review("meeting-1", "file-1", download_url, fixture.len(), start);
+
+        let report = {
+            let engine = SyncEngine::new(
+                &db,
+                ledger,
+                cloud.clone(),
+                destination.clone(),
+                &api,
+                &downloader,
+                &PlentyOfSpace,
+                temp.path().join("staging"),
+                None,
+            );
+            engine
+                .sync_review("account-1", &review)
+                .await
+                .expect("upload failure is reported, not fatal")
+        };
+        assert_eq!(report.core.failed_jobs, 1);
+        assert_eq!(report.failed_files.len(), 1);
+        assert!(report.failed_files[0].reason.contains("rejected"));
+        let job = db
+            .load_download_job("account-1", "meeting-1", "file-1", &destination.id)
+            .expect("load failed job")
+            .expect("failed job exists");
+        assert_eq!(job.phase, DownloadPhase::Failed);
+        assert!(job.failure_reason.as_deref().unwrap().contains("rejected"));
         download_server.shutdown().await;
         api_server.shutdown().await;
     }

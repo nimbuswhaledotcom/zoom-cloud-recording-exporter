@@ -60,6 +60,9 @@ pub enum ExporterError {
     #[error("download request failed with HTTP {status}")]
     DownloadHttp { status: u16 },
 
+    #[error("{0}")]
+    ControlPaused(String),
+
     #[error("download integrity check failed: {0}")]
     DownloadIntegrity(String),
 
@@ -89,6 +92,9 @@ pub enum ExporterError {
 
     #[error("{0}")]
     Message(String),
+
+    #[error("{0}")]
+    Usage(String),
 }
 
 impl From<reqwest::Error> for ExporterError {
@@ -120,6 +126,21 @@ impl ExporterError {
                 ..
             } | Self::DownloadHttp { status: 404 | 410 }
                 | Self::DownloadUrlExpired { status: 410 }
+        )
+    }
+
+    /// True when the error means the run cannot continue until the operator
+    /// intervenes (credentials, keychain, database, or local I/O).
+    pub fn is_fatal(&self) -> bool {
+        matches!(
+            self,
+            Self::ReauthRequired(_)
+                | Self::TokenEndpoint { .. }
+                | Self::Keychain(_)
+                | Self::Database(_)
+                | Self::Io(_)
+                | Self::Url(_)
+                | Self::InvalidTokenResponse(_)
         )
     }
 }

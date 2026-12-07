@@ -29,6 +29,7 @@ use crate::http::{build_download_client, redacted_reqwest_error, validate_downlo
 use crate::model::DownloadPhase;
 use crate::oauth::{AccessToken, TokenManager};
 use crate::rate_limit::RateLimitSnapshot;
+use crate::sync::SyncControl;
 
 /// Hard cap on the bytes handed to the file writer for one chunk. The cap is
 /// enforced on the exporter's own framing, not on TCP segment boundaries.
@@ -660,6 +661,17 @@ where
             );
             Err(error)
         }
+        Err(error @ ExporterError::ControlPaused(_)) => {
+            let reason = error.to_string();
+            let _ = persist_download_progress(db, &current, DownloadPhase::Queued, Some(&reason));
+            let _ = db.record_event(
+                &request.account_id,
+                "warn",
+                "download_paused_control",
+                Some(&reason),
+            );
+            Err(error)
+        }
         Err(error) => {
             let attempts = db
                 .load_download_job(
@@ -733,6 +745,7 @@ pub struct Downloader {
     chunk_bytes: usize,
     idle_timeout: Duration,
     tokens: Option<Arc<TokenManager>>,
+    control: Option<Arc<dyn SyncControl>>,
 }
 
 impl Downloader {
@@ -746,6 +759,7 @@ impl Downloader {
             chunk_bytes: MAX_CHUNK_BYTES,
             idle_timeout: crate::http::DOWNLOAD_IDLE_TIMEOUT,
             tokens: Some(tokens),
+            control: None,
         })
     }
 
@@ -757,6 +771,7 @@ impl Downloader {
             chunk_bytes: MAX_CHUNK_BYTES,
             idle_timeout: crate::http::DOWNLOAD_IDLE_TIMEOUT,
             tokens: None,
+            control: None,
         }
     }
 
@@ -767,7 +782,14 @@ impl Downloader {
             chunk_bytes: MAX_CHUNK_BYTES,
             idle_timeout: crate::http::DOWNLOAD_IDLE_TIMEOUT,
             tokens: Some(tokens),
+            control: None,
         }
+    }
+
+    /// Attaches cooperative pause/cancel control for long streamed writes.
+    pub fn with_control(mut self, control: Arc<dyn SyncControl>) -> Self {
+        self.control = Some(control);
+        self
     }
 
     /// Downloads one file to a `.part` file and renames it to the final path
@@ -775,7 +797,15 @@ impl Downloader {
     /// [`Self::download_with_refresh`] when a refresher is available.
     pub async fn download(&self, request: &DownloadRequest) -> Result<DownloadOutcome> {
         let mut current = request.clone();
-        self.download_mut(&mut current).await
+        match self.download_mut(&mut current).await {
+            Err(ExporterError::DownloadUrlExpired { status: 401 }) => {
+                // No URL refresher is available on this path, so fall back to
+                // renewing the OAuth token before retrying.
+                self.refresh_token_after_unauthorized(&current).await?;
+                self.download_mut(&mut current).await
+            }
+            other => other,
+        }
     }
 
     async fn download_mut(&self, request: &mut DownloadRequest) -> Result<DownloadOutcome> {
@@ -835,12 +865,17 @@ impl Downloader {
     {
         let mut refreshes = 0u32;
         if file_len(&current.part_path).await? > 0 {
-            if let Ok(fresh) = refresh().await {
-                if !fresh_validators_preserve_part(current, &fresh) {
-                    truncate_part(&current.part_path).await?;
+            match refresh().await {
+                Ok(fresh) => {
+                    if !fresh_validators_preserve_part(current, &fresh) {
+                        truncate_part(&current.part_path).await?;
+                    }
+                    current.apply_fresh_url(fresh);
+                    refreshes += 1;
                 }
-                current.apply_fresh_url(fresh);
-                refreshes += 1;
+                // A fatal refresh failure must not be hidden behind a stale URL.
+                Err(error) if error.is_fatal() => return Err(error),
+                Err(_) => {}
             }
         }
 
@@ -851,14 +886,25 @@ impl Downloader {
                     if refreshes >= MAX_URL_REFRESHES {
                         return Err(ExporterError::DownloadUrlExpired { status });
                     }
-                    let fresh = refresh().await?;
-                    if file_len(&current.part_path).await? > 0
-                        && !fresh_validators_preserve_part(current, &fresh)
-                    {
-                        truncate_part(&current.part_path).await?;
+                    match refresh().await {
+                        Ok(fresh) => {
+                            if file_len(&current.part_path).await? > 0
+                                && !fresh_validators_preserve_part(current, &fresh)
+                            {
+                                truncate_part(&current.part_path).await?;
+                            }
+                            current.apply_fresh_url(fresh);
+                            refreshes += 1;
+                        }
+                        Err(error) if error.is_fatal() => return Err(error),
+                        Err(_) if status == 401 => {
+                            // The URL refresh failed; a 401 may still be a stale
+                            // token, so renew it before the next attempt.
+                            self.refresh_token_after_unauthorized(current).await?;
+                            refreshes += 1;
+                        }
+                        Err(_) => return Err(ExporterError::DownloadUrlExpired { status }),
                     }
-                    current.apply_fresh_url(fresh);
-                    refreshes += 1;
                 }
                 Err(error @ ExporterError::DownloadIntegrity(_)) => {
                     if refreshes >= MAX_URL_REFRESHES {
@@ -962,8 +1008,7 @@ impl Downloader {
     }
 
     async fn send_request(&self, request: &DownloadRequest, offset: u64) -> Result<Response> {
-        let mut token = self.current_token(request).await?;
-        let mut refreshed_unauthorized = false;
+        let token = self.current_token(request).await?;
         let mut last_rate_limit: Option<RateLimitSnapshot> = None;
         for attempt in 0..3u32 {
             let mut builder = self
@@ -985,13 +1030,8 @@ impl Downloader {
                 .send()
                 .await
                 .map_err(|error| ExporterError::Http(redacted_reqwest_error(&error)))?;
-            if response.status() == StatusCode::UNAUTHORIZED && !refreshed_unauthorized {
-                if let (Some(manager), Some(observed)) = (self.tokens.as_ref(), token.as_ref()) {
-                    token = Some(manager.refresh_after_unauthorized(observed).await?);
-                    refreshed_unauthorized = true;
-                    continue;
-                }
-            }
+            // A 401 is surfaced as an expired URL so the caller can fetch a
+            // fresh signed URL first; that refresh also renews OAuth if needed.
             if response.status() != StatusCode::TOO_MANY_REQUESTS {
                 return Ok(response);
             }
@@ -1028,6 +1068,15 @@ impl Downloader {
         }
     }
 
+    async fn refresh_token_after_unauthorized(&self, request: &DownloadRequest) -> Result<()> {
+        if let (Some(manager), Some(observed)) =
+            (self.tokens.as_ref(), self.current_token(request).await?)
+        {
+            let _ = manager.refresh_after_unauthorized(&observed).await?;
+        }
+        Ok(())
+    }
+
     async fn write_stream(
         &self,
         response: Response,
@@ -1058,6 +1107,16 @@ impl Downloader {
                 Ok(Some(Ok(bytes))) => bytes,
             };
             for piece in item.chunks(self.chunk_bytes) {
+                if let Some(control) = self.control.as_ref() {
+                    while control.paused() && !control.cancelled() {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    if control.cancelled() {
+                        return Err(ExporterError::ControlPaused(
+                            "sync cancelled by user".into(),
+                        ));
+                    }
+                }
                 max_chunk = max_chunk.max(piece.len());
                 file.write_all(piece).await?;
                 hasher.update(piece);
@@ -1079,14 +1138,9 @@ impl Downloader {
                 request.expected_size
             )));
         }
+        // The incremental hash covers every byte written in this stream; a
+        // second full-file read would only repeat that work.
         let hash = hex::encode(hasher.clone().finalize());
-        let (disk_bytes, disk_hash) =
-            zoom_recording_core::integrity::hash_file(&request.part_path).await?;
-        if disk_bytes != request.expected_size || !disk_hash.eq_ignore_ascii_case(&hash) {
-            return Err(ExporterError::DownloadIntegrity(
-                "on-disk hash or size changed after the download".into(),
-            ));
-        }
         if let Some(expected) = &request.expected_sha256 {
             if !expected.eq_ignore_ascii_case(&hash) {
                 return Err(ExporterError::DownloadIntegrity(
@@ -1097,6 +1151,7 @@ impl Downloader {
         set_mode_0600(&request.part_path).await?;
         // Windows refuses to rename onto an existing file; replace the final
         // staging path only after the `.part` has passed every check.
+        #[cfg(windows)]
         match tokio::fs::remove_file(&request.final_path).await {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

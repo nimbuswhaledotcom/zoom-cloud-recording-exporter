@@ -11,15 +11,115 @@ use zoom_exporter_core::model::DateRange;
 use crate::control::AtomicSyncControl;
 use crate::service::{date_range_from_strings, ExporterService};
 
+pub const EXIT_ERROR: u8 = 1;
+pub const EXIT_USAGE: u8 = 2;
+pub const EXIT_FAILED_JOBS: u8 = 3;
+pub const EXIT_SIGINT: u8 = 130;
+#[cfg(unix)]
+pub const EXIT_SIGTERM: u8 = 143;
+
+pub const USAGE: &str = "\
+Zoom Cloud Recording Exporter agent
+
+USAGE:
+    zoom-cloud-exporter-agent [--config PATH] <command> [options]
+
+COMMANDS:
+    connect              Authorize Zoom through the loopback OAuth flow
+    status               Print connection and job status
+    enumerate --start YYYY-MM-DD --end YYYY-MM-DD
+                         List recordings without downloading
+    sync --start YYYY-MM-DD --end YYYY-MM-DD
+                         Download, upload, and publish recordings
+    test-destination [--id ID]
+                         Probe the active or named destination
+    logout               Remove the stored Zoom OAuth bundle
+    cleanup              Remove orphaned parts and manifested staging
+    config               Print the non-secret configuration view
+    set-secret --reference SERVICE/ACCOUNT
+                         Store one secret value read from stdin
+
+OPTIONS:
+    --config PATH        Use an explicit configuration file
+    -h, --help           Print this help and exit
+    -V, --version        Print the version and exit
+
+SIGNALS:
+    SIGINT / SIGTERM stop a sync gracefully; a second signal exits immediately.
+
+EXIT STATUS:
+    0   success (including a paused run)
+    1   the run could not complete
+    2   bad usage
+    3   the run finished but some files or uploads failed
+    130 interrupted by SIGINT
+    143 interrupted by SIGTERM";
+
+pub fn command_is_known(command: &str) -> bool {
+    matches!(
+        command,
+        "connect"
+            | "status"
+            | "enumerate"
+            | "sync"
+            | "test-destination"
+            | "logout"
+            | "cleanup"
+            | "config"
+            | "set-secret"
+    )
+}
+
+/// Maps a completed sync report to the documented exit status.
+pub fn exit_code(command: &str, report: &Value) -> u8 {
+    if command != "sync" {
+        return 0;
+    }
+    if report
+        .get("cancelled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return EXIT_SIGINT;
+    }
+    let failed_files = report
+        .get("failed_files")
+        .and_then(Value::as_array)
+        .map(|files| !files.is_empty())
+        .unwrap_or(false);
+    let core_failed = report
+        .get("core_failed")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if failed_files || core_failed > 0 {
+        EXIT_FAILED_JOBS
+    } else {
+        0
+    }
+}
+
 /// Runs one CLI command against a service. The return value is the JSON object
 /// the binary prints on success. Errors contain structural, redacted text only.
 pub async fn run(args: &[String], service: &ExporterService) -> Result<Value> {
-    let command = args.first().map(String::as_str).ok_or_else(|| {
-        ExporterError::Message(
-            "usage: zoom-cloud-exporter-agent <connect|status|enumerate|sync|test-destination|logout|cleanup|config|set-secret> [options]"
-                .into(),
-        )
-    })?;
+    run_with_control(args, service, Arc::new(AtomicSyncControl::new())).await
+}
+
+/// Same dispatch as [`run`] but with a caller-owned control so the binary can
+/// cancel a sync from a signal handler.
+pub async fn run_with_control(
+    args: &[String],
+    service: &ExporterService,
+    control: Arc<AtomicSyncControl>,
+) -> Result<Value> {
+    let command = args
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| ExporterError::Usage(USAGE.into()))?;
+    if !command_is_known(command) {
+        return Err(ExporterError::Usage(format!(
+            "unknown command '{command}'; run --help for the command list"
+        )));
+    }
     let flags = &args[1..];
 
     // Startup cleanup is part of the documented app lifecycle. It keeps active
@@ -51,7 +151,6 @@ pub async fn run(args: &[String], service: &ExporterService) -> Result<Value> {
         }
         "sync" => {
             let range = parse_range(flags)?;
-            let control = Arc::new(AtomicSyncControl::new());
             let report = service.sync(range, control).await?;
             to_json(report)
         }
@@ -68,7 +167,7 @@ pub async fn run(args: &[String], service: &ExporterService) -> Result<Value> {
         "config" => to_json(service.config_view()),
         "set-secret" => {
             let reference = flag_value(flags, "--reference").ok_or_else(|| {
-                ExporterError::Message("set-secret requires --reference <service/account>".into())
+                ExporterError::Usage("set-secret requires --reference <service/account>".into())
             })?;
             let mut value = String::new();
             std::io::stdin()
@@ -78,9 +177,7 @@ pub async fn run(args: &[String], service: &ExporterService) -> Result<Value> {
             let report = service.set_secret(&reference, &value)?;
             to_json(report)
         }
-        other => Err(ExporterError::Message(format!(
-            "unknown command '{other}'; expected connect, status, enumerate, sync, test-destination, logout, cleanup, config, or set-secret"
-        ))),
+        _ => unreachable!("command was validated above"),
     }
 }
 
@@ -605,7 +702,41 @@ mod tests {
         let error = runtime
             .block_on(run(&[], &service))
             .expect_err("missing command");
-        assert!(error.to_string().contains("usage:"));
+        assert!(error.to_string().contains("USAGE:"));
+
+        let error = runtime
+            .block_on(run(&["bogus".into()], &service))
+            .expect_err("unknown command");
+        assert!(matches!(error, ExporterError::Usage(_)));
+    }
+
+    #[test]
+    fn partial_failures_map_to_the_documented_exit_status() {
+        let failed = json!({
+            "failed_files": [{"meeting_uuid": "meeting-1", "reason": "boom"}],
+            "core_failed": 0,
+            "cancelled": false
+        });
+        assert_eq!(exit_code("sync", &failed), EXIT_FAILED_JOBS);
+        let core_failed = json!({
+            "failed_files": [],
+            "core_failed": 2,
+            "cancelled": false
+        });
+        assert_eq!(exit_code("sync", &core_failed), EXIT_FAILED_JOBS);
+        let clean = json!({
+            "failed_files": [],
+            "core_failed": 0,
+            "cancelled": false
+        });
+        assert_eq!(exit_code("sync", &clean), 0);
+        assert_eq!(exit_code("status", &failed), 0);
+        let cancelled = json!({
+            "failed_files": [],
+            "core_failed": 0,
+            "cancelled": true
+        });
+        assert_eq!(exit_code("sync", &cancelled), EXIT_SIGINT);
     }
 
     #[test]

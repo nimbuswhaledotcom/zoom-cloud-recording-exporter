@@ -281,6 +281,8 @@ pub struct EnumerationReview {
     /// When Zoom's daily quota is exhausted and the reset is far away, the run
     /// stops cleanly with this time instead of holding a worker for hours.
     pub rate_limited_until: Option<DateTime<Utc>>,
+    /// Set when the operator cancelled the run before enumeration finished.
+    pub paused: Option<String>,
 }
 
 /// One page from `GET /users/me/recordings`. The list endpoint may include
