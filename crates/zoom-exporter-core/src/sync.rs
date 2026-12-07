@@ -1553,7 +1553,7 @@ mod tests {
         assert_eq!(api_requests.len(), 2);
         assert_eq!(
             api_requests[1].target,
-            "/meetings/meeting%252Fuuid%252F%252Fone/recordings"
+            "/v2/meetings/meeting%252Fuuid%252F%252Fone/recordings"
         );
 
         let destination = destination_config(&destination_root);

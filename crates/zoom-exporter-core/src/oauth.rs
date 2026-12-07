@@ -846,7 +846,7 @@ pub async fn fetch_identity(
     api_url: &str,
     access_token: &str,
 ) -> Result<ZoomIdentity> {
-    let endpoint = format!("{}/users/me", api_url.trim_end_matches('/'));
+    let endpoint = crate::api::zoom_api_endpoint(api_url, "/users/me");
     let response = http
         .get(endpoint)
         .bearer_auth(access_token)
@@ -1615,11 +1615,33 @@ mod tests {
         let requests = server.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, "GET");
-        assert_eq!(requests[0].target, "/users/me");
+        assert_eq!(requests[0].target, "/v2/users/me");
         assert_eq!(
             requests[0].header("authorization"),
             Some("Bearer access-token-1")
         );
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn identity_fetch_with_v2_api_url_is_not_doubled() {
+        let server = TestServer::start(vec![TestResponse::json(
+            200,
+            &serde_json::json!({
+                "id": "zoom-user-1",
+                "account_id": "account-1"
+            }),
+        )])
+        .await;
+        let api_url = format!("{}/v2", server.base_url());
+        let identity = fetch_identity(&reqwest::Client::new(), &api_url, "access-token-1")
+            .await
+            .unwrap();
+        assert_eq!(identity.zoom_user_id, "zoom-user-1");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].target, "/v2/users/me");
+        assert!(!requests[0].target.contains("/v2/v2"));
         server.shutdown().await;
     }
 

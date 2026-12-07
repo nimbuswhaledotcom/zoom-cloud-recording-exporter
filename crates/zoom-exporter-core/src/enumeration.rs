@@ -499,9 +499,9 @@ mod tests {
         let requests = server.requests();
         assert_eq!(requests.len(), 4);
         assert!(!requests[0].target.contains("next_page_token"));
-        assert_eq!(requests[1].target, "/meetings/meeting-1/recordings");
+        assert_eq!(requests[1].target, "/v2/meetings/meeting-1/recordings");
         assert!(requests[2].target.contains("next_page_token=token-2"));
-        assert_eq!(requests[3].target, "/meetings/meeting-2/recordings");
+        assert_eq!(requests[3].target, "/v2/meetings/meeting-2/recordings");
         server.shutdown().await;
     }
 

@@ -115,8 +115,7 @@ impl ZoomApi {
                         // refresh may rotate `api_url`, and the retry must use
                         // the new value rather than the pre-refresh one.
                         let base_url = tokens.api_url().await;
-                        let request_url =
-                            format!("{}{}", base_url.trim_end_matches('/'), path_and_query);
+                        let request_url = zoom_api_endpoint(&base_url, &path_and_query);
                         let response = http
                             .get(&request_url)
                             .bearer_auth(&token.value)
@@ -286,6 +285,28 @@ fn chrono_duration(duration: Duration) -> chrono::Duration {
 async fn sleep_until(until: DateTime<Utc>) {
     let duration = (until - Utc::now()).to_std().unwrap_or(Duration::ZERO);
     tokio::time::sleep(duration).await;
+}
+
+/// Builds a Zoom REST URL below the documented `/v2` API root.
+///
+/// Zoom token responses sometimes include `/v2` in `api_url` and sometimes
+/// omit it. Callers pass paths relative to the API root (for example
+/// `/users/me`), and this helper guarantees exactly one `/v2` segment.
+pub fn zoom_api_endpoint(api_url: &str, path_and_query: &str) -> String {
+    let base = api_url.trim_end_matches('/');
+    let base = base
+        .strip_suffix("/v2")
+        .or_else(|| base.strip_suffix("/V2"))
+        .unwrap_or(base);
+    let mut path = path_and_query.trim_start_matches('/');
+    if path.eq_ignore_ascii_case("v2") {
+        path = "";
+    } else if let Some((first, rest)) = path.split_once('/') {
+        if first.eq_ignore_ascii_case("v2") {
+            path = rest;
+        }
+    }
+    format!("{base}/v2/{path}")
 }
 
 /// Encodes a Zoom meeting UUID for a URL path. Zoom requires a second encoding
@@ -597,6 +618,8 @@ mod tests {
 
         let requests = server.requests();
         assert_eq!(requests.len(), 2);
+        assert!(requests[0].target.starts_with("/v2/users/me/recordings?"));
+        assert!(requests[1].target.starts_with("/v2/users/me/recordings?"));
         assert!(requests[0]
             .target
             .contains("from=2024-01-01&to=2024-01-31&page_size=300"));
@@ -688,7 +711,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(
             requests[0].target,
-            "/meetings/%252Fabc%252F%252Fdef/recordings"
+            "/v2/meetings/%252Fabc%252F%252Fdef/recordings"
         );
         server.shutdown().await;
     }
@@ -829,7 +852,7 @@ mod tests {
         assert_eq!(token_server.requests().len(), 1);
         let retried = second_api.requests();
         assert_eq!(retried.len(), 1);
-        assert_eq!(retried[0].target, "/users/me");
+        assert_eq!(retried[0].target, "/v2/users/me");
         assert_eq!(retried[0].header("authorization"), Some("Bearer access-2"));
         first_api.shutdown().await;
         second_api.shutdown().await;
@@ -869,8 +892,52 @@ mod tests {
         assert_eq!(identity.email.as_deref(), Some("ada@example.com"));
         let requests = server.requests();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].target, "/users/me");
+        assert_eq!(requests[0].target, "/v2/users/me");
         assert_eq!(requests[0].header("authorization"), Some("Bearer access-1"));
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn api_url_with_v2_suffix_produces_single_v2_paths() {
+        let server = TestServer::start(vec![
+            TestResponse::json(200, &identity_json()),
+            TestResponse::json(200, &json!({"uuid": "meeting-1", "recording_files": []})),
+            TestResponse::json(200, &json!({"meetings": []})),
+        ])
+        .await;
+        let store = Arc::new(MemoryTokenStore::with_value(
+            serde_json::to_string(&test_bundle(&format!("{}/v2", server.base_url()))).unwrap(),
+        ));
+        let tokens = Arc::new(
+            TokenManager::new(
+                store,
+                Client::new(),
+                format!("{}/oauth/token", server.base_url()),
+            )
+            .unwrap(),
+        );
+        let api = ZoomApi::new(tokens, Client::new(), test_retry());
+        api.get_identity().await.unwrap();
+        api.get_meeting_recordings("meeting-1").await.unwrap();
+        let window = DateRange::new(
+            chrono::NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+            chrono::NaiveDate::from_ymd_opt(2024, 1, 31).unwrap(),
+        )
+        .unwrap();
+        api.list_user_recordings_page(&window, None).await.unwrap();
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].target, "/v2/users/me");
+        assert_eq!(requests[1].target, "/v2/meetings/meeting-1/recordings");
+        assert!(requests[2].target.starts_with("/v2/users/me/recordings?"));
+        for request in &requests {
+            assert!(
+                !request.target.contains("/v2/v2"),
+                "unexpected doubled prefix in {}",
+                request.target
+            );
+        }
         server.shutdown().await;
     }
 
@@ -898,5 +965,36 @@ mod tests {
     #[test]
     fn default_api_url_is_https() {
         assert_eq!(DEFAULT_API_URL, "https://api.zoom.us");
+    }
+
+    #[test]
+    fn zoom_api_endpoint_normalizes_the_v2_prefix() {
+        assert_eq!(
+            zoom_api_endpoint("https://api.zoom.us", "/users/me"),
+            "https://api.zoom.us/v2/users/me"
+        );
+        assert_eq!(
+            zoom_api_endpoint("https://api.zoom.us/", "users/me"),
+            "https://api.zoom.us/v2/users/me"
+        );
+        assert_eq!(
+            zoom_api_endpoint("https://api.zoom.us/v2", "/users/me"),
+            "https://api.zoom.us/v2/users/me"
+        );
+        assert_eq!(
+            zoom_api_endpoint("https://api.zoom.us/v2/", "/users/me"),
+            "https://api.zoom.us/v2/users/me"
+        );
+        assert_eq!(
+            zoom_api_endpoint("https://api.zoom.us/v2", "/v2/users/me"),
+            "https://api.zoom.us/v2/users/me"
+        );
+        assert_eq!(
+            zoom_api_endpoint(
+                "https://api.zoom.us/v2",
+                "/users/me/recordings?from=2024-01-01"
+            ),
+            "https://api.zoom.us/v2/users/me/recordings?from=2024-01-01"
+        );
     }
 }
