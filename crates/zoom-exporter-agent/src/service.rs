@@ -634,12 +634,9 @@ impl ExporterService {
 
     /// Enumerates the authenticated user's recordings and returns a redacted
     /// review view. The signed download URLs stay inside the engine; the view
-    /// only says whether Zoom supplied one.
+    /// only says whether Zoom supplied one. Listing does not touch destination
+    /// credentials, so a review is available before a destination is set up.
     pub async fn enumerate(&self, range: DateRange) -> Result<ReviewView> {
-        let config = self.config_snapshot();
-        let destination = config.active_destination()?.clone();
-        destination_provider_with_resolver(&destination, self.resolver.as_ref())
-            .map_err(|error| augment_drive_error(&destination, error, &config))?;
         let db = self.open_db()?;
         let identity = self.require_identity(&db)?;
         let tokens = self.token_manager()?;
@@ -664,13 +661,15 @@ impl ExporterService {
         let identity = self.require_identity(&db)?;
         let tokens = self.token_manager()?;
         let api = ZoomApi::with_default_client(tokens.clone(), RetryPolicy::default())?;
+        // Resolve the destination before enumeration so a missing destination
+        // secret fails the run before any Zoom API request is made.
+        let destination = config.active_destination()?.clone();
+        let provider = destination_provider_with_resolver(&destination, self.resolver.as_ref())
+            .map_err(|error| augment_drive_error(&destination, error, &config))?;
         let review = EnumerationEngine::new(&api, &db)
             .with_control(control.clone())
             .run(&identity.account_id, range.clone())
             .await?;
-        let destination = config.active_destination()?.clone();
-        let provider = destination_provider_with_resolver(&destination, self.resolver.as_ref())
-            .map_err(|error| augment_drive_error(&destination, error, &config))?;
         let ledger = Arc::new(Ledger::open(config.core_ledger_path())?);
         let downloader = Downloader::new(tokens)?.with_control(control.clone());
         zoom_exporter_core::fs_security::create_private_dir(&config.staging_root())?;
@@ -1113,6 +1112,28 @@ mod tests {
             failure_reason: None,
         })
         .expect("download job stores");
+    }
+
+    fn config_with_active_drive(data_dir: PathBuf, destination_root: PathBuf) -> AppConfig {
+        let mut config = local_only_config(data_dir, destination_root).expect("config builds");
+        config.destinations.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "drive-primary",
+                "name": "Google Drive",
+                "kind": "google_drive",
+                "concurrency": 1,
+                "config": {
+                    "client_id": { "$secret": GOOGLE_DRIVE_CLIENT_ID_REFERENCE },
+                    "client_secret": { "$secret": GOOGLE_DRIVE_CLIENT_SECRET_REFERENCE },
+                    "refresh_token": { "$secret": GOOGLE_DRIVE_REFRESH_TOKEN_REFERENCE },
+                    "root_folder_id": "folder-123"
+                }
+            }))
+            .expect("Drive config deserializes"),
+        );
+        config.active_destination = "drive-primary".into();
+        config.normalize().expect("config normalizes");
+        config
     }
 
     #[test]
@@ -1629,6 +1650,100 @@ mod tests {
         assert!(text.contains("README"));
         assert!(!text.contains("drive-client-id"));
         assert!(!text.contains("drive-client-secret"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn enumerate_succeeds_without_destination_secrets() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let config =
+            config_with_active_drive(temp.path().join("data"), temp.path().join("exports"));
+        seed_identity(&config.exporter_db_path());
+        let server = TestServer::start(vec![TestResponse::json(
+            200,
+            &serde_json::json!({
+                "page_count": 0,
+                "page_size": 300,
+                "total_records": 0,
+                "meetings": []
+            }),
+        )])
+        .await;
+        let backend = Arc::new(MemorySecretBackend::new());
+        backend.put(
+            zoom_exporter_core::oauth::DEFAULT_KEYCHAIN_REFERENCE,
+            &serde_json::to_string(&bundle(&server.base_url())).expect("bundle serializes"),
+        );
+        // Deliberately leave every Google Drive secret unset.
+        let service = ExporterService::new(
+            config,
+            temp.path().join("config.json"),
+            backend.clone(),
+            backend,
+            Arc::new(SystemDiskProbe),
+            Arc::new(NoopBrowser),
+        )
+        .expect("service builds");
+        let range = date_range_from_strings("2024-01-01", "2024-01-31").expect("range");
+        let review = service
+            .enumerate(range)
+            .await
+            .expect("enumeration does not require destination secrets");
+        assert!(review.empty);
+        assert_eq!(review.effective_windows.len(), 1);
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "enumeration should have queried Zoom once"
+        );
+        server.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sync_fails_fast_on_missing_destination_secret_without_zoom_requests() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let config =
+            config_with_active_drive(temp.path().join("data"), temp.path().join("exports"));
+        seed_identity(&config.exporter_db_path());
+        let server = TestServer::start(vec![TestResponse::json(
+            200,
+            &serde_json::json!({
+                "page_count": 0,
+                "page_size": 300,
+                "total_records": 0,
+                "meetings": []
+            }),
+        )])
+        .await;
+        let backend = Arc::new(MemorySecretBackend::new());
+        backend.put(
+            zoom_exporter_core::oauth::DEFAULT_KEYCHAIN_REFERENCE,
+            &serde_json::to_string(&bundle(&server.base_url())).expect("bundle serializes"),
+        );
+        backend.put(GOOGLE_DRIVE_CLIENT_ID_REFERENCE, "drive-client-id");
+        backend.put(GOOGLE_DRIVE_CLIENT_SECRET_REFERENCE, "drive-client-secret");
+        // The refresh token is deliberately missing.
+        let service = ExporterService::new(
+            config,
+            temp.path().join("config.json"),
+            backend.clone(),
+            backend,
+            Arc::new(SystemDiskProbe),
+            Arc::new(NoopBrowser),
+        )
+        .expect("service builds");
+        let range = date_range_from_strings("2024-01-01", "2024-01-31").expect("range");
+        let error = service
+            .sync(range, Arc::new(zoom_exporter_core::sync::NoopSyncControl))
+            .await
+            .expect_err("missing destination secret must fail the sync");
+        let text = error.to_string();
+        assert!(text.contains(GOOGLE_DRIVE_REFRESH_TOKEN_REFERENCE));
+        assert!(text.contains("refresh token"));
+        assert!(
+            server.requests().is_empty(),
+            "sync must fail before any Zoom API request"
+        );
+        server.shutdown().await;
     }
 
     #[tokio::test(flavor = "current_thread")]
