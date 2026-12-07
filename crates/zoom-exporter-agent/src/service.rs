@@ -7,10 +7,11 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
+use fs2::FileExt;
 use serde::Serialize;
 use zoom_exporter_core::api::ZoomApi;
 use zoom_exporter_core::db::{DownloadJobRecord, ExporterDb, FailedFileRecord, RunEvent};
@@ -323,6 +324,10 @@ pub struct TestDestinationReport {
 /// The production service. Every operation constructs the same non-secret
 /// configuration from the config file; tokens and destination credentials are
 /// read from the OS keychain on demand.
+struct SyncRunLock {
+    _file: std::fs::File,
+}
+
 pub struct ExporterService {
     config: RwLock<AppConfig>,
     config_path: PathBuf,
@@ -331,6 +336,7 @@ pub struct ExporterService {
     probe: Arc<dyn DiskProbe>,
     opener: Arc<dyn BrowserOpener>,
     connect_timeout: Duration,
+    token_manager: StdMutex<Option<Arc<TokenManager>>>,
 }
 
 impl ExporterService {
@@ -371,6 +377,7 @@ impl ExporterService {
             probe,
             opener,
             connect_timeout: CALLBACK_TIMEOUT,
+            token_manager: StdMutex::new(None),
         })
     }
 
@@ -421,12 +428,49 @@ impl ExporterService {
 
     fn token_manager(&self) -> Result<Arc<TokenManager>> {
         let config = self.config_snapshot();
+        let mut guard = self
+            .token_manager
+            .lock()
+            .expect("token manager lock poisoned");
+        if let Some(manager) = guard.as_ref() {
+            return Ok(manager.clone());
+        }
         let store = Arc::new(self.token_store());
-        Ok(Arc::new(TokenManager::new(
+        let manager = Arc::new(TokenManager::new(
             store,
             build_api_client()?,
             config.zoom_token_endpoint.clone(),
-        )?))
+        )?);
+        *guard = Some(manager.clone());
+        Ok(manager)
+    }
+
+    fn invalidate_token_manager(&self) {
+        if let Ok(mut guard) = self.token_manager.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Holds the exporter's exclusive run lock for one sync. It lives in the
+    /// exporter data directory and is deliberately separate from the core
+    /// ledger's per-destination run lock, which `run_until_idle` acquires
+    /// itself. The lock is released when the guard is dropped, including on
+    /// error or panic.
+    fn acquire_sync_lock(&self, config: &AppConfig) -> Result<SyncRunLock> {
+        std::fs::create_dir_all(&config.data_dir)?;
+        let path = config.data_dir.join("sync.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        file.try_lock_exclusive().map_err(|_| {
+            ExporterError::Message(format!(
+                "another sync is already running for {}",
+                config.data_dir.display()
+            ))
+        })?;
+        Ok(SyncRunLock { _file: file })
     }
 
     fn require_identity(&self, db: &ExporterDb) -> Result<ZoomIdentity> {
@@ -561,6 +605,7 @@ impl ExporterService {
         .with_timeout(self.connect_timeout);
         let store = self.token_store();
         let bundle: TokenBundle = flow.authorize_and_store(&store).await?;
+        self.invalidate_token_manager();
         let identity = fetch_identity(&http, &bundle.api_url, &bundle.access_token).await?;
         let db = self.open_db()?;
         db.upsert_identity(&identity, &config.zoom_token_reference)?;
@@ -596,6 +641,7 @@ impl ExporterService {
         control: Arc<dyn SyncControl>,
     ) -> Result<SyncOutcome> {
         let config = self.config_snapshot();
+        let _sync_lock = self.acquire_sync_lock(&config)?;
         let db = self.open_db()?;
         let identity = self.require_identity(&db)?;
         let tokens = self.token_manager()?;
@@ -694,6 +740,7 @@ impl ExporterService {
     pub fn logout(&self) -> Result<LogoutReport> {
         let config = self.config_snapshot();
         self.backend.delete(&config.zoom_token_reference)?;
+        self.invalidate_token_manager();
         Ok(LogoutReport {
             token_reference: config.zoom_token_reference.clone(),
             removed: true,
@@ -715,6 +762,9 @@ impl ExporterService {
             )));
         }
         self.backend.store(reference, value)?;
+        if reference == self.config_snapshot().zoom_token_reference {
+            self.invalidate_token_manager();
+        }
         Ok(SecretStoredReport {
             reference: reference.to_owned(),
             stored: true,
@@ -1086,6 +1136,56 @@ mod tests {
         assert!(!report.connected);
         assert_eq!(report.connection_state, "reauth_required");
         assert!(report.zoom_token_expires_at.is_none());
+    }
+
+    #[test]
+    fn sync_run_lock_is_exclusive_and_released_on_drop() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let config = local_only_config(temp.path().join("data"), temp.path().join("exports"))
+            .expect("config builds");
+        let backend = Arc::new(MemorySecretBackend::new());
+        let service = ExporterService::new(
+            config.clone(),
+            temp.path().join("config.json"),
+            backend.clone(),
+            backend,
+            Arc::new(SystemDiskProbe),
+            Arc::new(NoopBrowser),
+        )
+        .expect("service builds");
+        let first = service.acquire_sync_lock(&config).expect("first lock");
+        let error = service
+            .acquire_sync_lock(&config)
+            .expect_err("second lock is rejected");
+        assert!(error
+            .to_string()
+            .contains("another sync is already running"));
+        drop(first);
+        let _second = service.acquire_sync_lock(&config).expect("lock released");
+    }
+
+    #[test]
+    fn token_manager_is_shared_across_service_calls() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let config = local_only_config(temp.path().join("data"), temp.path().join("exports"))
+            .expect("config builds");
+        let backend = Arc::new(MemorySecretBackend::new());
+        backend.put(
+            zoom_exporter_core::oauth::DEFAULT_KEYCHAIN_REFERENCE,
+            &serde_json::to_string(&bundle("https://api.zoom.us")).expect("bundle serializes"),
+        );
+        let service = ExporterService::new(
+            config,
+            temp.path().join("config.json"),
+            backend.clone(),
+            backend,
+            Arc::new(SystemDiskProbe),
+            Arc::new(NoopBrowser),
+        )
+        .expect("service builds");
+        let first = service.token_manager().expect("first manager");
+        let second = service.token_manager().expect("second manager");
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[tokio::test(flavor = "current_thread")]

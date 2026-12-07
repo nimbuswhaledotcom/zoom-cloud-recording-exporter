@@ -10,6 +10,7 @@ zoom-exporter-core = { path = "../zoom-exporter-core" }
 zoom-recording-core.workspace = true
 zoom-uploader-agent.workspace = true
 chrono.workspace = true
+fs2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
