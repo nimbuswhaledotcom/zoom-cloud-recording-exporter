@@ -1,11 +1,8 @@
-# Zoom Cloud Recording Exporter - Architecture and MVP Design
+# Zoom Cloud Recording Exporter - Architecture
 
-Status: **approved by the Product Manager on 2026-12-06 at commit c18ed67, with ten binding
-additions folded into this document and the MVP plan. Implementation proceeds through M1-M8.**
-
-This document defines the MVP architecture for a separate desktop application that exports the
-authenticated Zoom user's cloud recordings to storage the user controls. It is written against
-the Product Manager's binding conditions and the shared-core stability contract.
+This document describes the architecture of a separate desktop application that exports the
+authenticated Zoom user's cloud recordings to storage the user controls. It builds on the shared
+`zoom-recording-core` engine from the Local Uploader.
 
 ## Decision summary
 
@@ -16,21 +13,19 @@ the Product Manager's binding conditions and the shared-core stability contract.
 | Zoom scope | Authenticated user's recordings only (`/users/me/recordings`); no account/admin export |
 | Secret storage | Tokens and destination credentials in the OS keychain only; config holds references/placeholders |
 | First destination | Local or network folder, zero credentials, end-to-end first |
-| Cloud destination for MVP | Google Drive, using the shared core provider; S3-compatible follows |
-| Shared core | Path dependency on `zoom-recording-core` at the current uploader HEAD; no edits or fork |
+| Cloud destination | Google Drive, using the shared core provider; S3-compatible follows |
+| Shared core | Git dependency on `zoom-recording-core` pinned to an exact revision; no edits or fork |
 | Exporter state | Exporter-owned SQLite sidecar; core ledger remains authoritative for upload/manifest state |
 | Download strategy | Stream Zoom bytes to a staging file in bounded chunks, hash while streaming, then hand the file to the core queue |
-| Verification | Headless tests locally through `lowram-build.sh`; Tauri and three-OS proof in GitHub Actions only |
+| Verification | Headless tests with `cargo test`; the desktop shell is built with the Tauri CLI |
 
-The brief cites uploader HEAD `44dca88`; the uploader workspace and the Product Manager's
-shared-core stability record are now at `a1c10c2b58ae86463a5712bd2cc4c6c43c334e0c`
-(`zoom-recording-core` 0.1.0). This plan uses that checkout as the path dependency and records
-the exact commit in the repository documentation and CI checkout. No core change is currently
-requested.
+The shared core (`zoom-recording-core` 0.1.0) and the uploader agent's provider/keychain helpers
+are Git dependencies pinned by revision in the workspace `Cargo.toml`. Changing the pin is a
+one-line change.
 
 ## Product scope and non-goals
 
-### MVP scope
+### Scope
 
 - Connect one Zoom user through OAuth.
 - Enumerate that user's cloud recordings over a user-selected date range, using monthly API
@@ -38,7 +33,7 @@ requested.
 - Download video, audio, transcript, chat, caption, and other recording files exposed by Zoom.
 - Stream every download; never hold a complete recording in memory.
 - Upload each downloaded file through the shared core to a destination.
-- Support a local/network folder as the zero-credential path and Google Drive as the MVP cloud
+- Support a local/network folder as the zero-credential path and Google Drive as the first cloud
   destination. S3-compatible storage is the next destination, not required for the first
   acceptance run.
 - Preserve the shared core's manifest schema v1 and dated layout.
@@ -51,9 +46,8 @@ requested.
 - Deleting recordings from Zoom.
 - Account-level or admin export (server-to-server OAuth).
 - Transcoding, editing, or previewing media.
-- Webhook-driven real-time capture in the MVP. Enumeration is the source of truth.
-- A browser session or dependency on nimbuswhale.com. The hosted exporter remains a read-only
-  reference for the destination contract.
+- Webhook-driven real-time capture. Enumeration is the source of truth.
+- A browser session or dependency on any hosted service.
 - Scheduling inside the desktop app beyond a manually started sync. The CLI can be scheduled by
   the operating system.
 
@@ -64,9 +58,8 @@ crates/zoom-exporter-core/     headless OAuth, Zoom API, enumeration, download, 
                                sync orchestration, core integration
 crates/zoom-exporter-agent/    headless CLI, provider factory adapter, keychain adapter
 crates/zoom-cloud-exporter/    Tauri v2 shell and commands; excluded from default-members
-src/                           static desktop UI (HTML/CSS/JS), copied to dist by CI
-docs/                          architecture, MVP plan, operations notes
-.github/workflows/ci.yml       three-OS fmt, clippy, headless tests, static UI, Tauri debug build
+src/                           static desktop UI (HTML/CSS/JS), bundled by Tauri
+docs/                          architecture notes
 ```
 
 The engine is usable without Tauri. The desktop shell only translates commands and events to
@@ -88,29 +81,18 @@ Trust boundaries:
 - **Logs and UI events**: no token values, no refresh-token values, no raw download URLs, and no
   resolved destination secrets.
 
-## Low-RAM build policy
+## Build layout
 
-The host has about 2.6 GiB RAM and is shared with Happy Desktop and production nimbuswhale.com.
-The following are mandatory:
-
-- Workspace `Cargo.toml` sets `[profile.dev]` and `[profile.test]` with `debug = 0`,
-  `incremental = false`, and `codegen-units = 1`.
-- `.cargo/config.toml` sets `[build] jobs = 1` and `incremental = false`.
-- `default-members` contains only `zoom-exporter-core` and `zoom-exporter-agent`.
-- Every cargo/npm/build command runs through
-  `/home/dreamtcs/happy/Bots/chief_of_staff/bin/lowram-build.sh`.
-- Local compiling is limited to one command at a time and to headless crates:
-  `cargo check -p <headless-crate> -j 1` and
-  `cargo test -p <headless-crate> -j 1 -- --test-threads=1`.
-- No local Tauri/GTK/WebKit build, no `--workspace`, no release build, no `cargo doc`, no watcher,
-  and no dev server.
-- GitHub Actions may use `--workspace` and is the only place the desktop shell is built.
+- `default-members` contains only `zoom-exporter-core` and `zoom-exporter-agent`, so a bare
+  `cargo check`, `cargo test`, or `cargo clippy` never compiles the Tauri/GTK/WebKit shell.
+- The desktop shell is built explicitly with `cargo tauri build` from `crates/zoom-cloud-exporter`.
+- Headless crates are tested single-threaded: `cargo test -- --test-threads=1`.
 
 ## OAuth and token lifecycle
 
 ### Marketplace configuration
 
-The user supplies a dedicated Zoom Marketplace app owned by the user. For the desktop MVP the app
+The user supplies a dedicated Zoom Marketplace app owned by the user. For the desktop app the app
 must enable **Use Public Client OAuth** and use a loopback redirect. The public client ID is not a
 client secret. The public client has no client secret in the token exchange, refresh, or revoke
 requests. If the Marketplace app exposes a client secret for confidential use, this application
@@ -133,8 +115,7 @@ Required granular scopes for a new Marketplace app:
 No `admin` or `master` scope is requested. If the Marketplace app is a legacy/classic app, the
 equivalent classic scopes are `user:read` and `recording:read`; the implementation must document
 which set the user's app uses. Transcript files are obtained from the recording file list, so the
-separate meeting-transcript endpoint and `cloud_recording:read:meeting_transcript` are not needed
-in the MVP.
+separate meeting-transcript endpoint and `cloud_recording:read:meeting_transcript` are not needed.
 
 ### Authorization flow
 
@@ -220,7 +201,7 @@ real OS keychain.
 ### Recording enumeration
 
 The authenticated-user endpoint is `GET /users/me/recordings`, not an account/admin endpoint.
-The MVP's per-account/per-user scope is exactly the authenticated user represented by the token.
+The per-account/per-user scope is exactly the authenticated user represented by the token.
 
 Enumeration proceeds in date windows:
 
@@ -340,7 +321,7 @@ verified-but-unmanifested jobs. If any upload failed, the staging files remain a
 A startup cleanup removes orphaned `.part` files and files whose exporter record says the export
 is manifested. The UI exposes a "Clean staging" action; the CLI exposes a cleanup command.
 
-In M7 the startup path is wired on both surfaces: the CLI runs cleanup before its normal commands,
+The startup path is wired on both surfaces: the CLI runs cleanup before its normal commands,
 and the desktop shell spawns the same `ExporterService::cleanup` at startup. The active `.part` set
 comes from the exporter database, so cleanup never removes a partial file belonging to a downloading
 job. The explicit cleanup command and UI action run the same service method.
@@ -383,7 +364,7 @@ Stable identity:
 - Core asset ID: `zoom-v1-<64-hex SHA-256>` derived from the account ID, raw Zoom meeting UUID,
   Zoom recording file ID, and the completed file's SHA-256. The full digest lets a changed file
   become a new core asset instead of colliding with the old primary key. The core asset
-  fingerprint includes the same four inputs. Including `account_id` now, even though the MVP
+  fingerprint includes the same four inputs. Including `account_id` now, even though the exporter
   connects one account, prevents two accounts' recordings from colliding if a second account is
   added later. The core's `destination_id + asset_fingerprint` identity remains unique and
   idempotent.
@@ -404,8 +385,8 @@ Duplicate prevention:
 - A `downloading` file resumes from the recorded offset.
 - Core ledger recovery from `verified` to `manifested` is respected; the exporter does not reupload
   a verified file just because metadata publication was interrupted.
-- If the core has no direct job lookup by `(destination_id, asset_id)`, the exporter requests one
-  additive public ledger method from the Product Manager; it never queries core tables directly.
+- If the core has no direct job lookup by `(destination_id, asset_id)`, the exporter needs one additive public
+  ledger method upstream; it never queries core tables directly.
 
 Destination configuration is stored as JSON with `$secret` placeholders. Resolved values are
 never written back to the exporter database. The keychain reference and Zoom identity are
@@ -413,12 +394,8 @@ non-secret; tokens are not.
 
 ## Shared-core reuse contract
 
-The exporter depends on the uploader workspace by path for now:
-
-```toml
-zoom-recording-core = { path = "../../zoom-local-recording-uploader/local-uploader-build/crates/zoom-recording-core" }
-zoom-uploader-agent = { path = "../../zoom-local-recording-uploader/local-uploader-build/crates/zoom-uploader-agent" }
-```
+The exporter depends on two crates from the uploader repository (see "Pinned Git dependency"
+below): `zoom-recording-core` and `zoom-uploader-agent`.
 
 The second dependency is used only for its public provider factory and keychain helpers; the
 exporter does not call the uploader's local-discovery `run_agent_once` entry point. The core is
@@ -433,7 +410,7 @@ Stable surfaces the exporter relies on:
 - Manifest schema v1, merge/idempotency semantics, dated paths, `index.json`, per-meeting JSON, and
   README layout.
 - Public ledger methods as the intended API. The exporter does not query core tables directly.
-  `verified_jobs(destination_id, limit)` is sufficient for the M5 verified-to-manifested recovery;
+  `verified_jobs(destination_id, limit)` is sufficient for verified-to-manifested recovery;
   destination manifest/index evidence and the exporter sidecar cover the rest. No direct
   `(destination_id, asset_id)` job lookup is needed at present.
 
@@ -462,23 +439,21 @@ Manifest compatibility:
   end-time/duration fields may be enriched later through core merge helpers without changing
   schema version 1.
 - The exporter does not replace or reinterpret the core's ledger semantics. If a core change is
-  genuinely needed, it is requested from the Product Manager with a precise justification.
+  genuinely needed, it is proposed upstream with a precise justification.
 
-### Path dependency to git or registry
+### Pinned Git dependency
 
-Local development uses the sibling uploader checkout. To move to a Git dependency later:
+The exporter depends on the uploader repository through Git, pinned by exact revision in the
+workspace `Cargo.toml`:
 
-1. Publish the uploader repository and record the exact commit.
-2. Replace each path dependency with
-   `zoom-recording-core = { git = "https://.../zoom-local-recording-uploader", rev = "<commit>" }`
-   (and the same for `zoom-uploader-agent` if still used).
-3. Run `cargo update -p zoom-recording-core` and commit `Cargo.lock`.
-4. Verify the shared-core contract against that commit; update this document's pinned commit.
+```toml
+zoom-recording-core = { git = "https://github.com/nimbuswhaledotcom/zoom-local-recording-uploader.git", rev = "<commit>" }
+zoom-uploader-agent = { git = "https://github.com/nimbuswhaledotcom/zoom-local-recording-uploader.git", rev = "<commit>" }
+```
 
-For a registry dependency, replace the path with the published crate version and pin it in
-`Cargo.lock`. Do not vendor a copy as a substitute for either path or Git dependency. CI currently
-needs the uploader repository available at the sibling path; the workflow section below records
-that constraint.
+`Cargo.lock` is committed. To move the pin, change `rev` in both lines, run
+`cargo update -p zoom-recording-core`, commit `Cargo.lock`, and verify the shared-core contract
+against the new commit. Do not vendor a copy of the core.
 
 ## Destination integration
 
@@ -490,7 +465,7 @@ that constraint.
   -> core queue -> local destination -> remote read-back -> manifest/index -> rerun idempotency.
 - The test creates all media under a temporary directory. It never touches real recordings.
 
-### Google Drive (MVP cloud destination)
+### Google Drive
 
 - Provider: core `GoogleDriveDestination` through the uploader agent provider factory.
 - Credentials: Google OAuth client ID, client secret, and refresh token, supplied as `$secret`
@@ -534,7 +509,7 @@ that constraint.
 - Provider: core `ObjectStoreProvider` with `S3Config`; custom endpoint, region, path-style,
   prefix, and multipart behavior are core-owned.
 - Credentials use `$secret` placeholders.
-- Not required for the first MVP acceptance run; it follows Google Drive.
+- Planned; it follows Google Drive.
 
 ## Sync workflow
 
@@ -580,7 +555,7 @@ that constraint.
 The UI never receives token values. It receives non-secret status, counts, paths, and redacted
 messages. A background task owns the run; commands mutate its pause/stop flags and return status.
 
-The M7 shell registers thin Tauri commands for status, config view, connect/logout, enumerate,
+The shell registers thin Tauri commands for status, config view, connect/logout, enumerate,
 start sync, pause/resume/cancel, run status, destination test, cleanup, secret storage, destination
 save, and opening a local destination folder. It manages only the service handle and the atomic
 pause/cancel flags; all database, provider, ledger, keychain, download, and upload work is in
@@ -636,35 +611,6 @@ is streamed through the downloader into a sink that records the maximum chunk le
 the maximum is <= the configured chunk size, including when the test server writes larger TCP
 segments, and that the full hash/size is correct.
 
-## CI and release proof
-
-GitHub Actions runs on `ubuntu-22.04`, `macos-latest`, and `windows-latest`. Each job:
-
-1. Checks out the exporter repository into
-   `zoom-cloud-recording-exporter/cloud-exporter-build` and the uploader repository into
-   `zoom-local-recording-uploader/local-uploader-build`, so the documented relative path dependency
-   resolves. The uploader checkout is pinned to `a1c10c2b58ae86463a5712bd2cc4c6c43c334e0c`.
-2. Installs Rust stable with rustfmt and clippy; Linux installs GTK/WebKit/AppIndicator build
-   dependencies.
-3. Runs scoped formatting:
-   `cargo fmt -p zoom-exporter-core -p zoom-exporter-agent -p zoom-cloud-exporter -- --check`.
-   (`--all` would also format the path dependency and fail on the uploader's pre-existing
-   formatting; the uploader workspace is not ours to change.)
-4. Runs `cargo clippy --workspace --all-targets --locked -- -D warnings`.
-5. Runs headless tests for `zoom-exporter-core` and `zoom-exporter-agent` single-threaded.
-6. Copies the static UI into `dist`.
-7. Runs `cargo tauri build --debug --no-bundle` in the shell crate.
-
-CI may use `--workspace`; local development must not. The desktop shell and three-OS proof are
-CI-only. A green CI run is required before claiming desktop support.
-
-The uploader repository currently has no Git remote. Until one exists, CI cannot perform the
-sibling checkout; this is an explicit open dependency. The workflow uses a repository variable
-such as `CORE_REPOSITORY` and a pinned commit, checks out the uploader repository into the sibling
-path, and fails loudly with a clear message naming `CORE_REPOSITORY`, the pinned commit, and the
-expected path when the checkout is missing. The README CI section documents the manual enablement
-steps. Local path development remains unaffected.
-
 ## Dependencies and cost notes
 
 The exporter adds a small headless dependency set. Heavy dependencies are inherited from the
@@ -687,43 +633,18 @@ main compile cost remains the core's existing provider stack.
 ## Risks and open items
 
 1. **Marketplace app and scopes**: the user must enable Public Client OAuth and register the
-   loopback redirect, then grant the three granular scopes. Credentials arrive through the secret
-   form; mocks are used until then. If the app is classic, document/use `recording:read` and
+   loopback redirect, then grant the three granular scopes. If the app is classic, document/use `recording:read` and
    `user:read` instead.
-2. **Uploader repository remote**: the path dependency is local-only until the uploader repository
-   is published. CI's sibling checkout requires that remote and the pinned commit. This does not
-   block local headless work, but it blocks a three-OS CI run.
-3. **Real-account acceptance**: PM acceptance item "pagination verified against a real account
-   with >1 page" and a real Google Drive smoke test need credentials. Until then, the evidence is
-   mock-based and must be labelled as such.
-4. **Zoom window limit**: the API's exact date-window cap is provider behavior. The client starts
+2. **Live-account verification**: pagination across more than one real page and a real Google
+   Drive upload/read-back have not been exercised; current coverage is mock-based.
+3. **Zoom window limit**: the API's exact date-window cap is provider behavior. The client starts
    with calendar months and splits on rejection; this is tested with a mock that rejects an
    over-wide window.
-5. **Download redirects/auth**: Zoom download URLs can redirect. The implementation follows a
+4. **Download redirects/auth**: Zoom download URLs can redirect. The implementation follows a
    bounded redirect policy and tests both same-host and cross-host redirects; the bearer token is
    not logged.
-6. **Disk pressure**: local-folder export may need staging plus destination space. Preflight and
+5. **Disk pressure**: local-folder export may need staging plus destination space. Preflight and
    cleanup are mandatory; low disk pauses the run rather than failing the whole batch.
-7. **Core topic semantics**: the core queue derives manifest topic text from the meeting folder
+6. **Core topic semantics**: the core queue derives manifest topic text from the meeting folder
    name. The exporter uses a readable, sanitized folder name with a unique suffix where needed;
    optional end-time/duration enrichment can use core merge helpers without changing schema v1.
-
-## MVP plan
-
-The detailed milestone and acceptance mapping is in `docs/MVP-PLAN.md`. In short:
-
-1. Scope sign-off on this document and the MVP plan.
-2. Scaffold the workspace with the low-RAM profiles, path dependencies, and CI workflow.
-3. Implement OAuth/PKCE/keychain and identity against mocks.
-4. Implement enumeration/pagination/rate-limit handling against mocks; report the milestone to the
-   Product Manager.
-5. Implement streaming downloads, resume, disk preflight, and exporter state.
-6. Integrate the core ledger/queue and prove local-folder end-to-end with synthetic files; report
-   the milestone.
-7. Add Google Drive through the shared provider and prove the cloud contract with mocks.
-8. Build the Tauri shell/UI and CLI; verify headless crates locally through the wrapper and the
-   desktop build only in CI.
-9. Write the README (install, Marketplace setup, run modes, CI), finish tests and documentation,
-   and send the completion summary for PM confirmation.
-
-No implementation claim will be made beyond what has actually been run and observed.
