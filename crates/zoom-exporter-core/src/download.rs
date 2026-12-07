@@ -713,6 +713,9 @@ pub fn redacted_error_text(error: &ExporterError) -> String {
         ExporterError::ApiEndpoint { status, .. } => {
             format!("Zoom API returned HTTP {status}")
         }
+        ExporterError::DownloadHttp { status } => {
+            format!("download returned HTTP {status}")
+        }
         ExporterError::RateLimitedUntil { until, .. } => {
             format!("Zoom rate limit exhausted until {}", until.to_rfc3339())
         }
@@ -1126,7 +1129,9 @@ fn is_expired_status(status: StatusCode) -> bool {
 }
 
 fn status_error(status: StatusCode) -> ExporterError {
-    ExporterError::Http(format!("download returned HTTP {}", status.as_u16()))
+    ExporterError::DownloadHttp {
+        status: status.as_u16(),
+    }
 }
 
 fn content_range_matches(headers: &HeaderMap, start: u64, expected_size: u64) -> bool {

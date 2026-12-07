@@ -220,6 +220,21 @@ impl<'a> SyncEngine<'a> {
             if file.availability != FileAvailability::Ready {
                 continue;
             }
+            // A terminal skipped job stays skipped across runs; retrying a
+            // vanished recording forever would keep the CLI exit code nonzero.
+            let saved_job = self.db.load_download_job(
+                account_id,
+                &meeting_uuid,
+                &file.file.zoom_file_id,
+                &self.destination.id,
+            )?;
+            if saved_job
+                .as_ref()
+                .map(|job| job.phase == DownloadPhase::Skipped)
+                .unwrap_or(false)
+            {
+                continue;
+            }
             report.files_ready += 1;
             let Some(download_url) = file.file.download_url.clone() else {
                 continue;
@@ -346,12 +361,6 @@ impl<'a> SyncEngine<'a> {
             // A previous attempt may have persisted validators for an
             // interrupted `.part`. Reuse them so a restart can send a
             // conditional Range request instead of truncating the partial file.
-            let saved_job = self.db.load_download_job(
-                account_id,
-                &meeting_uuid,
-                &file.file.zoom_file_id,
-                &self.destination.id,
-            )?;
             let request = DownloadRequest {
                 account_id: account_id.to_owned(),
                 destination_id: self.destination.id.clone(),
@@ -449,6 +458,28 @@ impl<'a> SyncEngine<'a> {
                 }
                 Err(error @ ExporterError::ReauthRequired(_)) => {
                     return Ok(Some(redacted_error_text(&error)));
+                }
+                Err(error) if error.is_permanently_unavailable() => {
+                    let reason = redacted_error_text(&error);
+                    let _ = self.db.set_download_phase(
+                        account_id,
+                        &meeting_uuid,
+                        &file.file.zoom_file_id,
+                        &self.destination.id,
+                        DownloadPhase::Skipped,
+                        Some(&reason),
+                        None,
+                    );
+                    let _ = std::fs::remove_file(&paths.part_path);
+                    let _ = self.db.record_event(
+                        account_id,
+                        "info",
+                        "download_skipped",
+                        Some(&format!(
+                            "meeting {} file {} is no longer available: {}",
+                            meeting_uuid, file.file.zoom_file_id, reason
+                        )),
+                    );
                 }
                 Err(error) => {
                     let reason = redacted_error_text(&error);
@@ -2416,6 +2447,94 @@ mod tests {
         assert_eq!(job.phase, DownloadPhase::Manifested);
         assert_eq!(download_server.requests().len(), 2);
         assert_eq!(api_server.requests().len(), 0);
+
+        download_server.shutdown().await;
+        api_server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn vanished_recording_is_skipped_and_not_retried() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let destination_root = temp.path().join("destination");
+        let staging_root = temp.path().join("staging");
+        let db_path = temp.path().join("exporter.sqlite3");
+        let fixture = payload();
+        let raw_uuid = "meeting-vanished";
+        let file_id = "file-vanished";
+        let start = start_time();
+        let download_server =
+            TestServer::start(vec![TestResponse::new(404, b"gone".to_vec())]).await;
+        let download_url = format!(
+            "{}/download?token=signed-secret",
+            download_server.base_url()
+        );
+        let api_server = TestServer::start(Vec::new()).await;
+        let tokens = test_tokens(&api_server.base_url());
+        let api = ZoomApi::new(tokens.clone(), Client::new(), test_retry());
+        let downloader = Downloader::new(tokens).expect("downloader builds");
+        let db = ExporterDb::open(&db_path).expect("exporter database");
+        let destination = destination_config(&destination_root);
+        let provider = destination_provider(&destination).expect("local provider builds");
+        let ledger = Arc::new(Ledger::in_memory().expect("in-memory ledger"));
+        let review = review(raw_uuid, file_id, download_url, fixture.len(), start);
+        let paths = staging_paths(
+            &staging_root,
+            "account-1",
+            raw_uuid,
+            Some("Synthetic meeting"),
+            file_id,
+            Some("MP4"),
+            Some("MP4"),
+        );
+
+        let report = {
+            let engine = SyncEngine::new(
+                &db,
+                ledger.clone(),
+                provider.clone(),
+                destination.clone(),
+                &api,
+                &downloader,
+                &PlentyOfSpace,
+                staging_root.clone(),
+                Some(destination_root.clone()),
+            );
+            engine
+                .sync_review("account-1", &review)
+                .await
+                .expect("vanished recording is skipped, not fatal")
+        };
+        assert!(report.failed_files.is_empty());
+        assert_eq!(report.downloads_completed, 0);
+        let job = db
+            .load_download_job("account-1", raw_uuid, file_id, &destination.id)
+            .expect("load skipped job")
+            .expect("skipped job exists");
+        assert_eq!(job.phase, DownloadPhase::Skipped);
+        assert!(job.failure_reason.as_deref().unwrap().contains("404"));
+        assert!(!paths.part_path.exists());
+        assert_eq!(download_server.requests().len(), 1);
+
+        let report = {
+            let engine = SyncEngine::new(
+                &db,
+                ledger,
+                provider,
+                destination.clone(),
+                &api,
+                &downloader,
+                &PlentyOfSpace,
+                staging_root.clone(),
+                Some(destination_root.clone()),
+            );
+            engine
+                .sync_review("account-1", &review)
+                .await
+                .expect("second run skips the vanished recording")
+        };
+        assert!(report.failed_files.is_empty());
+        assert_eq!(report.downloads_completed, 0);
+        assert_eq!(download_server.requests().len(), 1);
 
         download_server.shutdown().await;
         api_server.shutdown().await;

@@ -57,6 +57,9 @@ pub enum ExporterError {
     #[error("download URL expired or was rejected (HTTP {status})")]
     DownloadUrlExpired { status: u16 },
 
+    #[error("download request failed with HTTP {status}")]
+    DownloadHttp { status: u16 },
+
     #[error("download integrity check failed: {0}")]
     DownloadIntegrity(String),
 
@@ -103,6 +106,21 @@ impl From<url::ParseError> for ExporterError {
 impl From<rusqlite::Error> for ExporterError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Database(error.to_string())
+    }
+}
+
+impl ExporterError {
+    /// True when Zoom reports that the recording no longer exists. These
+    /// failures are terminal: retrying them on every run only creates noise.
+    pub fn is_permanently_unavailable(&self) -> bool {
+        matches!(
+            self,
+            Self::ApiEndpoint {
+                status: 404 | 410,
+                ..
+            } | Self::DownloadHttp { status: 404 | 410 }
+                | Self::DownloadUrlExpired { status: 410 }
+        )
     }
 }
 

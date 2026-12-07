@@ -292,32 +292,51 @@ impl<'a> EnumerationEngine<'a> {
             Err(error) if is_run_fatal(&error) => Err(error),
             Err(error) => {
                 let reason = detail_failure_reason(&error);
+                // A vanished meeting is terminal. Its fallback files stay
+                // visible as skipped rather than failing every future run.
+                let terminal = error.is_permanently_unavailable();
                 let mut files = Vec::new();
                 if fallback_files.is_empty() {
-                    review.item_failures.push(ItemFailure {
-                        meeting_uuid: meeting_uuid.clone(),
-                        zoom_file_id: None,
-                        reason: reason.clone(),
-                    });
+                    if !terminal {
+                        review.item_failures.push(ItemFailure {
+                            meeting_uuid: meeting_uuid.clone(),
+                            zoom_file_id: None,
+                            reason: reason.clone(),
+                        });
+                    }
                 } else {
                     for file in fallback_files {
                         let file_id = file.zoom_file_id.clone();
-                        self.db.upsert_recording_file(
-                            account_id,
-                            &file,
-                            FileAvailability::Failed,
-                            Some(&reason),
-                        )?;
-                        files.push(ReviewFile {
-                            file,
-                            availability: FileAvailability::Failed,
-                            reason: Some(reason.clone()),
-                        });
-                        review.item_failures.push(ItemFailure {
-                            meeting_uuid: meeting_uuid.clone(),
-                            zoom_file_id: Some(file_id),
-                            reason: reason.clone(),
-                        });
+                        if terminal {
+                            self.db.upsert_recording_file(
+                                account_id,
+                                &file,
+                                FileAvailability::Skipped,
+                                Some(&reason),
+                            )?;
+                            files.push(ReviewFile {
+                                file,
+                                availability: FileAvailability::Skipped,
+                                reason: Some(reason.clone()),
+                            });
+                        } else {
+                            self.db.upsert_recording_file(
+                                account_id,
+                                &file,
+                                FileAvailability::Failed,
+                                Some(&reason),
+                            )?;
+                            files.push(ReviewFile {
+                                file,
+                                availability: FileAvailability::Failed,
+                                reason: Some(reason.clone()),
+                            });
+                            review.item_failures.push(ItemFailure {
+                                meeting_uuid: meeting_uuid.clone(),
+                                zoom_file_id: Some(file_id),
+                                reason: reason.clone(),
+                            });
+                        }
                     }
                 }
                 review.meetings.push(MeetingReview {
@@ -724,6 +743,37 @@ mod tests {
             .contains("malformed"));
         assert_eq!(review.item_failures.len(), 1);
         assert_eq!(db.failed_files("account-1").unwrap().len(), 1);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn vanished_meeting_is_skipped_not_failed() {
+        let server = TestServer::start(vec![
+            TestResponse::json(
+                200,
+                &json!({"meetings": [meeting_entry("meeting-1", "file-1")]}),
+            ),
+            TestResponse::new(404, "not found"),
+        ])
+        .await;
+        let (api, _store) = test_api(&server).await;
+        let db = ExporterDb::open_in_memory().unwrap();
+        let engine = EnumerationEngine::new(&api, &db);
+        let requested = DateRange::new(date(2024, 1, 1), date(2024, 1, 31)).unwrap();
+        let review = engine.run("account-1", requested).await.unwrap();
+        assert_eq!(review.meetings.len(), 1);
+        assert!(review.meetings[0]
+            .detail_error
+            .as_deref()
+            .unwrap()
+            .contains("404"));
+        assert!(review.item_failures.is_empty());
+        assert_eq!(review.meetings[0].files.len(), 1);
+        assert_eq!(
+            review.meetings[0].files[0].availability,
+            FileAvailability::Skipped
+        );
+        assert_eq!(db.failed_files("account-1").unwrap().len(), 0);
         server.shutdown().await;
     }
 }
