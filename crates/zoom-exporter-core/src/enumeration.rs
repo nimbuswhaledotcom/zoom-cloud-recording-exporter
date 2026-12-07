@@ -607,7 +607,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn meeting_detail_404_is_isolated_and_persisted() {
+    async fn meeting_detail_404_is_persisted_as_skipped() {
         let server = TestServer::start(vec![
             TestResponse::json(
                 200,
@@ -627,9 +627,13 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("404"));
-        assert_eq!(review.item_failures.len(), 1);
-        let failed = db.failed_files("account-1").unwrap();
-        assert_eq!(failed[0].file.zoom_file_id, "file-1");
+        assert!(review.item_failures.is_empty());
+        assert_eq!(review.meetings[0].files.len(), 1);
+        assert_eq!(
+            review.meetings[0].files[0].availability,
+            FileAvailability::Skipped
+        );
+        assert_eq!(db.failed_files("account-1").unwrap().len(), 0);
         server.shutdown().await;
     }
 
@@ -746,34 +750,4 @@ mod tests {
         server.shutdown().await;
     }
 
-    #[tokio::test]
-    async fn vanished_meeting_is_skipped_not_failed() {
-        let server = TestServer::start(vec![
-            TestResponse::json(
-                200,
-                &json!({"meetings": [meeting_entry("meeting-1", "file-1")]}),
-            ),
-            TestResponse::new(404, "not found"),
-        ])
-        .await;
-        let (api, _store) = test_api(&server).await;
-        let db = ExporterDb::open_in_memory().unwrap();
-        let engine = EnumerationEngine::new(&api, &db);
-        let requested = DateRange::new(date(2024, 1, 1), date(2024, 1, 31)).unwrap();
-        let review = engine.run("account-1", requested).await.unwrap();
-        assert_eq!(review.meetings.len(), 1);
-        assert!(review.meetings[0]
-            .detail_error
-            .as_deref()
-            .unwrap()
-            .contains("404"));
-        assert!(review.item_failures.is_empty());
-        assert_eq!(review.meetings[0].files.len(), 1);
-        assert_eq!(
-            review.meetings[0].files[0].availability,
-            FileAvailability::Skipped
-        );
-        assert_eq!(db.failed_files("account-1").unwrap().len(), 0);
-        server.shutdown().await;
-    }
 }
