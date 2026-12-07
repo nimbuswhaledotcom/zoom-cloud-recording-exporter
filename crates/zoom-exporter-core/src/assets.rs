@@ -160,16 +160,23 @@ pub fn core_asset_kind(file: &RecordingFileInfo) -> &'static str {
         .as_deref()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    match (file_type.as_str(), extension.as_str()) {
-        ("mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi", _)
-        | (_, "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi") => "video",
-        ("m4a" | "mp3" | "wav" | "aac" | "ogg", _) | (_, "m4a" | "mp3" | "wav" | "aac" | "ogg") => {
-            "audio"
-        }
-        ("chat" | "csv", _) | (_, "csv") => "chat",
-        ("cc" | "vtt" | "srt", _) | (_, "vtt" | "srt") => "caption",
-        ("transcript" | "txt", _) | (_, "txt") => "transcript",
-        _ => "other",
+    // Zoom's `file_type` is authoritative. The extension is only a fallback
+    // for providers that omit or invent the type, so a TRANSCRIPT recording
+    // with a VTT extension stays a transcript rather than a caption.
+    match file_type.as_str() {
+        "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi" => "video",
+        "m4a" | "mp3" | "wav" | "aac" | "ogg" => "audio",
+        "chat" | "csv" => "chat",
+        "cc" | "vtt" | "srt" => "caption",
+        "transcript" | "txt" => "transcript",
+        _ => match extension.as_str() {
+            "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi" => "video",
+            "m4a" | "mp3" | "wav" | "aac" | "ogg" => "audio",
+            "csv" => "chat",
+            "vtt" | "srt" => "caption",
+            "txt" => "transcript",
+            _ => "other",
+        },
     }
 }
 
@@ -185,8 +192,10 @@ fn core_asset_extension_from_parts(file_type: Option<&str>, extension: Option<&s
     let derived = extension.or_else(|| match file_type.map(str::to_ascii_lowercase).as_deref() {
         Some("mp4") => Some("mp4".to_owned()),
         Some("m4a") => Some("m4a".to_owned()),
-        Some("chat" | "csv") => Some("csv".to_owned()),
-        Some("transcript" | "cc") => Some("vtt".to_owned()),
+        Some("chat") => Some("txt".to_owned()),
+        Some("csv") => Some("csv".to_owned()),
+        Some("transcript" | "cc" | "vtt" | "srt") => Some("vtt".to_owned()),
+        Some("txt") => Some("txt".to_owned()),
         Some("mov") => Some("mov".to_owned()),
         Some("mp3") => Some("mp3".to_owned()),
         _ => None,
@@ -343,10 +352,36 @@ mod tests {
         let mut transcript = file();
         transcript.file_type = Some("TRANSCRIPT".into());
         transcript.file_extension = Some("VTT".into());
-        assert_eq!(core_asset_kind(&transcript), "caption");
+        assert_eq!(core_asset_kind(&transcript), "transcript");
+        assert_eq!(core_asset_extension(&transcript), "vtt");
+        let mut cc = file();
+        cc.file_type = Some("CC".into());
+        cc.file_extension = Some("VTT".into());
+        assert_eq!(core_asset_kind(&cc), "caption");
+        let mut chat_without_extension = file();
+        chat_without_extension.file_type = Some("CHAT".into());
+        chat_without_extension.file_extension = None;
+        assert_eq!(core_asset_kind(&chat_without_extension), "chat");
+        assert_eq!(core_asset_extension(&chat_without_extension), "txt");
         let mut other = file();
         other.file_type = Some("WEIRD".into());
         other.file_extension = Some("xyz".into());
         assert_eq!(core_asset_kind(&other), "other");
+    }
+
+    #[test]
+    fn extension_fallback_classifies_only_when_file_type_is_unknown() {
+        let mut vtt = file();
+        vtt.file_type = Some("WEIRD".into());
+        vtt.file_extension = Some("VTT".into());
+        assert_eq!(core_asset_kind(&vtt), "caption");
+        let mut txt = file();
+        txt.file_type = Some("WEIRD".into());
+        txt.file_extension = Some("TXT".into());
+        assert_eq!(core_asset_kind(&txt), "transcript");
+        let mut csv = file();
+        csv.file_type = Some("WEIRD".into());
+        csv.file_extension = Some("CSV".into());
+        assert_eq!(core_asset_kind(&csv), "chat");
     }
 }
