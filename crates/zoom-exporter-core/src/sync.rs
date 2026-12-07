@@ -2908,6 +2908,73 @@ mod tests {
         api_server.shutdown().await;
     }
 
+    struct CancelDuringUploadControl {
+        cloud: Arc<FakeCloudDestination>,
+    }
+
+    impl SyncControl for CancelDuringUploadControl {
+        fn paused(&self) -> bool {
+            false
+        }
+
+        fn cancelled(&self) -> bool {
+            // The first upload marks the run cancelled. The queue monitor or
+            // the post-batch check then reports the run as paused instead of
+            // silently finishing it.
+            self.cloud.uploads() > 0
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_upload_marks_the_run_paused() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let fixture = payload();
+        let start = start_time();
+        let download_server =
+            TestServer::start(vec![TestResponse::new(200, fixture.clone())]).await;
+        let download_url = format!("{}/download?token=signed", download_server.base_url());
+        let api_server = TestServer::start(Vec::new()).await;
+        let tokens = test_tokens(&api_server.base_url());
+        let api = ZoomApi::new(tokens.clone(), Client::new(), test_retry());
+        let downloader = Downloader::new(tokens).expect("downloader builds");
+        let db = ExporterDb::open(&temp.path().join("exporter.sqlite3")).expect("exporter db");
+        let cloud = Arc::new(FakeCloudDestination::new());
+        let destination = destination_config(&temp.path().join("destination"));
+        let ledger = Arc::new(Ledger::in_memory().expect("in-memory ledger"));
+        let review = review("meeting-1", "file-1", download_url, fixture.len(), start);
+        let control = CancelDuringUploadControl {
+            cloud: cloud.clone(),
+        };
+
+        let report = {
+            let engine = SyncEngine::new(
+                &db,
+                ledger,
+                cloud.clone(),
+                destination.clone(),
+                &api,
+                &downloader,
+                &PlentyOfSpace,
+                temp.path().join("staging"),
+                None,
+            )
+            .with_control(Arc::new(control));
+            engine
+                .sync_review("account-1", &review)
+                .await
+                .expect("cancel is reported, not fatal")
+        };
+        assert_eq!(report.paused.as_deref(), Some("sync cancelled by user"));
+        assert!(cloud.uploads() > 0);
+        let job = db
+            .load_download_job("account-1", "meeting-1", "file-1", &destination.id)
+            .expect("load job")
+            .expect("job exists");
+        assert_ne!(job.phase, DownloadPhase::Failed);
+        download_server.shutdown().await;
+        api_server.shutdown().await;
+    }
+
     struct ResumeAfterDelayControl {
         paused_calls: AtomicUsize,
     }
