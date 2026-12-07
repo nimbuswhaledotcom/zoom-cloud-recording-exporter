@@ -34,6 +34,11 @@ use crate::model::{
     DownloadPhase, EnumerationReview, FileAvailability, ItemFailure, MeetingReview,
 };
 
+/// The core ledger requires a limit for `verified_jobs`. This bound is far
+/// above any realistic history, so a verified asset is never missed because of
+/// an arbitrary row cap.
+const VERIFIED_JOBS_SCAN_LIMIT: usize = i64::MAX as usize;
+
 /// Cooperative run control supplied by the CLI or desktop shell. The exporter
 /// checks it between meetings and files, and mirrors it into the shared core
 /// queue while an upload batch is running.
@@ -884,7 +889,9 @@ impl<'a> SyncEngine<'a> {
     }
 
     fn core_has_verified_asset(&self, asset_id: &str) -> Result<bool> {
-        let verified = self.ledger.verified_jobs(&self.destination.id, 1000)?;
+        let verified = self
+            .ledger
+            .verified_jobs(&self.destination.id, VERIFIED_JOBS_SCAN_LIMIT)?;
         Ok(verified.iter().any(|record| record.asset.id == asset_id))
     }
 }
@@ -2213,6 +2220,90 @@ mod tests {
             .expect("load download job")
             .expect("download job exists");
         assert_eq!(job.phase, DownloadPhase::Manifested);
+        api_server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn verified_job_lookup_is_not_capped_at_one_thousand() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let destination = destination_config(&temp.path().join("destination"));
+        let provider = destination_provider(&destination).expect("local provider builds");
+        let ledger = Arc::new(Ledger::in_memory().expect("in-memory ledger"));
+        ledger
+            .upsert_destination(&destination)
+            .expect("upsert destination");
+
+        let folder = temp.path().join("staging").join("bulk");
+        let mut assets = Vec::new();
+        let mut asset_ids = Vec::new();
+        for index in 0..1001u32 {
+            let id = format!("asset-{index}");
+            asset_ids.push(id.clone());
+            assets.push(
+                serde_json::from_value(json!({
+                    "id": id,
+                    "meeting_id": "zoom-meeting-bulk",
+                    "path": folder.join(format!("{index}.mp4")).to_string_lossy(),
+                    "file_name": format!("{index}.mp4"),
+                    "kind": "video",
+                    "size": 1,
+                    "modified_at": start_time().to_rfc3339(),
+                    "fingerprint": format!("{index:064x}"),
+                    "ready": true
+                }))
+                .expect("core asset deserializes"),
+            );
+        }
+        let record: MeetingRecord = serde_json::from_value(json!({
+            "id": "zoom-meeting-bulk",
+            "meeting_id": "zoom-meeting-bulk",
+            "topic": "Bulk",
+            "started_at": start_time().to_rfc3339(),
+            "folder": folder.to_string_lossy(),
+            "assets": assets
+        }))
+        .expect("core meeting record deserializes");
+        ledger
+            .record_discovery(&[record])
+            .expect("record core discovery");
+        assert_eq!(
+            ledger
+                .enqueue_ready(&destination.id)
+                .expect("enqueue ready"),
+            1001
+        );
+        let claimed = ledger
+            .claim_due_jobs(&destination.id, 2000, 8)
+            .expect("claim due jobs");
+        assert_eq!(claimed.len(), 1001);
+        for job in &claimed {
+            ledger
+                .mark_verified(&job.job.id, &format!("{:064x}", 0))
+                .expect("mark core job verified");
+        }
+
+        let api_server = TestServer::start(Vec::new()).await;
+        let tokens = test_tokens(&api_server.base_url());
+        let api = ZoomApi::new(tokens.clone(), Client::new(), test_retry());
+        let downloader = Downloader::new(tokens).expect("downloader builds");
+        let db = ExporterDb::open_in_memory().expect("exporter database");
+        let engine = SyncEngine::new(
+            &db,
+            ledger.clone(),
+            provider,
+            destination.clone(),
+            &api,
+            &downloader,
+            &PlentyOfSpace,
+            temp.path().join("staging"),
+            Some(temp.path().join("destination")),
+        );
+        assert!(engine
+            .core_has_verified_asset(&asset_ids[1000])
+            .expect("verified lookup"));
+        assert!(engine
+            .core_has_verified_asset(&asset_ids[0])
+            .expect("verified lookup"));
         api_server.shutdown().await;
     }
 

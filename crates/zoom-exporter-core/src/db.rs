@@ -11,6 +11,10 @@ use crate::rate_limit::RateLimitSnapshot;
 /// Current exporter database schema version. Migrations are additive.
 pub const EXPORTER_DB_VERSION: i64 = 4;
 
+/// Retention bound for redacted run events per account. Older events are
+/// pruned as new ones arrive so the database cannot grow without limit.
+const MAX_RUN_EVENTS_PER_ACCOUNT: i64 = 500;
+
 /// A recording file the exporter marked as failed during enumeration, with the
 /// redacted reason the UI can show and retry by Zoom file ID.
 #[derive(Debug, Clone, PartialEq)]
@@ -556,11 +560,21 @@ impl ExporterDb {
                  staging_path = COALESCE(excluded.staging_path, download_jobs.staging_path),
                  expected_size = COALESCE(excluded.expected_size, download_jobs.expected_size),
                  bytes_downloaded = COALESCE(excluded.bytes_downloaded, download_jobs.bytes_downloaded),
-                 sha256 = COALESCE(excluded.sha256, download_jobs.sha256),
-                 asset_id = COALESCE(excluded.asset_id, download_jobs.asset_id),
-                 fingerprint = COALESCE(excluded.fingerprint, download_jobs.fingerprint),
-                 etag = COALESCE(excluded.etag, download_jobs.etag),
-                 last_modified = COALESCE(excluded.last_modified, download_jobs.last_modified),
+                 sha256 = CASE WHEN excluded.phase IN ('downloaded', 'core_queued', 'manifested')
+                               THEN COALESCE(excluded.sha256, download_jobs.sha256)
+                               ELSE excluded.sha256 END,
+                 asset_id = CASE WHEN excluded.phase IN ('downloaded', 'core_queued', 'manifested')
+                                 THEN COALESCE(excluded.asset_id, download_jobs.asset_id)
+                                 ELSE excluded.asset_id END,
+                 fingerprint = CASE WHEN excluded.phase IN ('downloaded', 'core_queued', 'manifested')
+                                    THEN COALESCE(excluded.fingerprint, download_jobs.fingerprint)
+                                    ELSE excluded.fingerprint END,
+                 etag = CASE WHEN excluded.phase IN ('downloaded', 'core_queued', 'manifested')
+                             THEN COALESCE(excluded.etag, download_jobs.etag)
+                             ELSE excluded.etag END,
+                 last_modified = CASE WHEN excluded.phase IN ('downloaded', 'core_queued', 'manifested')
+                                      THEN COALESCE(excluded.last_modified, download_jobs.last_modified)
+                                      ELSE excluded.last_modified END,
                  failure_reason = excluded.failure_reason,
                  updated_at = excluded.updated_at",
             params![
@@ -739,6 +753,17 @@ impl ExporterDb {
             "INSERT INTO run_events (account_id, level, event, detail, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![account_id, level, event, detail, Utc::now().to_rfc3339()],
+        )?;
+        self.conn.execute(
+            "DELETE FROM run_events
+             WHERE account_id = ?1
+               AND id NOT IN (
+                   SELECT id FROM run_events
+                   WHERE account_id = ?1
+                   ORDER BY id DESC
+                   LIMIT ?2
+               )",
+            params![account_id, MAX_RUN_EVENTS_PER_ACCOUNT],
         )?;
         Ok(())
     }
@@ -1151,6 +1176,56 @@ mod tests {
     }
 
     #[test]
+    fn fresh_download_clears_stale_completion_fields() {
+        let db = ExporterDb::open_in_memory().unwrap();
+        db.upsert_download_job(&DownloadJobUpdate {
+            account_id: "account-1",
+            meeting_uuid: "meeting-1",
+            zoom_file_id: "file-1",
+            destination_id: "dest-1",
+            phase: DownloadPhase::Downloaded,
+            staging_path: Some(Path::new("/tmp/staging/meeting-1/file-1.mp4")),
+            expected_size: Some(4096),
+            bytes_downloaded: Some(4096),
+            sha256: Some("old-sha"),
+            asset_id: Some("old-asset"),
+            fingerprint: Some("old-fingerprint"),
+            etag: Some("\"old-etag\""),
+            last_modified: Some("Wed, 10 Jan 2024 10:00:00 GMT"),
+            failure_reason: None,
+        })
+        .unwrap();
+        db.upsert_download_job(&DownloadJobUpdate {
+            account_id: "account-1",
+            meeting_uuid: "meeting-1",
+            zoom_file_id: "file-1",
+            destination_id: "dest-1",
+            phase: DownloadPhase::Downloading,
+            staging_path: Some(Path::new("/tmp/staging/meeting-1/file-1.mp4.part")),
+            expected_size: Some(4096),
+            bytes_downloaded: Some(0),
+            sha256: None,
+            asset_id: None,
+            fingerprint: None,
+            etag: None,
+            last_modified: None,
+            failure_reason: None,
+        })
+        .unwrap();
+        let job = db
+            .load_download_job("account-1", "meeting-1", "file-1", "dest-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.phase, DownloadPhase::Downloading);
+        assert_eq!(job.bytes_downloaded, 0);
+        assert_eq!(job.sha256, None);
+        assert_eq!(job.asset_id, None);
+        assert_eq!(job.fingerprint, None);
+        assert_eq!(job.etag, None);
+        assert_eq!(job.last_modified, None);
+    }
+
+    #[test]
     fn failed_download_increments_attempts_and_retains_part() {
         let db = ExporterDb::open_in_memory().unwrap();
         let staging = Path::new("/tmp/staging/meeting-1/file-1.mp4.part");
@@ -1237,6 +1312,24 @@ mod tests {
             events[1].detail.as_deref(),
             Some("insufficient disk space: need 100 bytes, have 50")
         );
+    }
+
+    #[test]
+    fn run_events_are_pruned_to_a_bounded_history() {
+        let db = ExporterDb::open_in_memory().unwrap();
+        for index in 0..505 {
+            db.record_event("account-1", "info", &format!("event-{index}"), None)
+                .unwrap();
+        }
+        let events = db.recent_events("account-1", 1000).unwrap();
+        assert_eq!(events.len(), MAX_RUN_EVENTS_PER_ACCOUNT as usize);
+        assert_eq!(events.first().unwrap().event, "event-504");
+        assert_eq!(events.last().unwrap().event, "event-5");
+        db.record_event("account-2", "info", "only-event", None)
+            .unwrap();
+        let other = db.recent_events("account-2", 10).unwrap();
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].event, "only-event");
     }
 
     #[test]

@@ -125,40 +125,7 @@ impl AppConfig {
     }
 
     fn validate_destinations(&self) -> Result<()> {
-        let mut seen = std::collections::HashSet::new();
-        for destination in &self.destinations {
-            if destination.id.trim().is_empty() {
-                return Err(ExporterError::Message(
-                    "destination id must not be empty".into(),
-                ));
-            }
-            if destination.kind.trim().is_empty() {
-                return Err(ExporterError::Message(format!(
-                    "destination '{}' has an empty kind",
-                    destination.id
-                )));
-            }
-            if destination.name.trim().is_empty() {
-                return Err(ExporterError::Message(format!(
-                    "destination '{}' has an empty name",
-                    destination.id
-                )));
-            }
-            if destination.concurrency == 0 {
-                return Err(ExporterError::Message(format!(
-                    "destination '{}' must allow at least one concurrent upload",
-                    destination.id
-                )));
-            }
-            if !seen.insert(destination.id.clone()) {
-                return Err(ExporterError::Message(format!(
-                    "duplicate destination id '{}'",
-                    destination.id
-                )));
-            }
-            validate_secret_placeholders(destination)?;
-        }
-        Ok(())
+        validate_destination_list(&self.destinations)
     }
 
     /// Writes the config through a same-directory temporary file, syncs it,
@@ -189,57 +156,35 @@ impl AppConfig {
     }
 
     /// Adds or replaces a destination. When `make_active` is set, the new
-    /// destination becomes the active one.
+    /// destination becomes the active one. Validation runs against a candidate
+    /// list, so a rejected destination leaves the config untouched.
     pub fn upsert_destination(
         &mut self,
         destination: DestinationConfig,
         make_active: bool,
     ) -> Result<()> {
-        if destination.id.trim().is_empty() {
-            return Err(ExporterError::Message(
-                "destination id must not be empty".into(),
-            ));
-        }
-        if destination.kind.trim().is_empty() {
-            return Err(ExporterError::Message(format!(
-                "destination '{}' has an empty kind",
-                destination.id
-            )));
-        }
-        if destination.name.trim().is_empty() {
-            return Err(ExporterError::Message(format!(
-                "destination '{}' has an empty name",
-                destination.id
-            )));
-        }
-        if destination.concurrency == 0 {
-            return Err(ExporterError::Message(format!(
-                "destination '{}' must allow at least one concurrent upload",
-                destination.id
-            )));
-        }
-        match self
-            .destinations
+        let mut candidate = self.destinations.clone();
+        match candidate
             .iter_mut()
             .find(|existing| existing.id == destination.id)
         {
             Some(existing) => *existing = destination.clone(),
-            None => self.destinations.push(destination.clone()),
+            None => candidate.push(destination.clone()),
         }
-        if make_active {
-            self.active_destination = destination.id;
-        }
-        self.validate_destinations()?;
-        if !self
-            .destinations
-            .iter()
-            .any(|existing| existing.id == self.active_destination)
-        {
+        let active = if make_active {
+            destination.id
+        } else {
+            self.active_destination.clone()
+        };
+        validate_destination_list(&candidate)?;
+        if !candidate.iter().any(|existing| existing.id == active) {
             return Err(ExporterError::Message(format!(
                 "active destination '{}' is not defined in the destinations list",
-                self.active_destination
+                active
             )));
         }
+        self.destinations = candidate;
+        self.active_destination = active;
         Ok(())
     }
 
@@ -362,6 +307,43 @@ pub fn local_destination(
         "config": { "root": root.to_string_lossy() }
     }))
     .map_err(|error| ExporterError::Message(format!("invalid local destination config: {error}")))
+}
+
+fn validate_destination_list(destinations: &[DestinationConfig]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for destination in destinations {
+        if destination.id.trim().is_empty() {
+            return Err(ExporterError::Message(
+                "destination id must not be empty".into(),
+            ));
+        }
+        if destination.kind.trim().is_empty() {
+            return Err(ExporterError::Message(format!(
+                "destination '{}' has an empty kind",
+                destination.id
+            )));
+        }
+        if destination.name.trim().is_empty() {
+            return Err(ExporterError::Message(format!(
+                "destination '{}' has an empty name",
+                destination.id
+            )));
+        }
+        if destination.concurrency == 0 {
+            return Err(ExporterError::Message(format!(
+                "destination '{}' must allow at least one concurrent upload",
+                destination.id
+            )));
+        }
+        if !seen.insert(destination.id.clone()) {
+            return Err(ExporterError::Message(format!(
+                "duplicate destination id '{}'",
+                destination.id
+            )));
+        }
+        validate_secret_placeholders(destination)?;
+    }
+    Ok(())
 }
 
 const SECRET_CONFIG_FIELDS: &[&str] = &[
@@ -573,6 +555,40 @@ mod tests {
             .upsert_destination(plaintext, true)
             .expect_err("upsert rejects plaintext credentials");
         assert!(error.to_string().contains("refresh_token"));
+    }
+
+    #[test]
+    fn failed_upsert_leaves_destinations_and_active_unchanged() {
+        let mut config = AppConfig {
+            data_dir: PathBuf::from("/tmp/exporter-data"),
+            ..Default::default()
+        };
+        config.normalize().expect("config normalizes");
+        let before_len = config.destinations.len();
+        let before_active = config.active_destination.clone();
+        let drive: DestinationConfig = serde_json::from_value(serde_json::json!({
+            "id": "drive-primary",
+            "name": "Google Drive",
+            "kind": "google_drive",
+            "concurrency": 1,
+            "config": {
+                "client_id": { "$secret": GOOGLE_DRIVE_CLIENT_ID_REFERENCE },
+                "client_secret": "plaintext-client-secret",
+                "refresh_token": { "$secret": GOOGLE_DRIVE_REFRESH_TOKEN_REFERENCE },
+                "root_folder_id": "folder-123"
+            }
+        }))
+        .expect("Drive destination config deserializes");
+        let error = config
+            .upsert_destination(drive, true)
+            .expect_err("plaintext secret rejected");
+        assert!(error.to_string().contains("client_secret"));
+        assert_eq!(config.destinations.len(), before_len);
+        assert!(!config
+            .destinations
+            .iter()
+            .any(|destination| destination.id == "drive-primary"));
+        assert_eq!(config.active_destination, before_active);
     }
 
     #[test]
