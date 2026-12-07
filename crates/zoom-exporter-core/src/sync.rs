@@ -19,7 +19,7 @@ use zoom_recording_core::integrity::hash_file;
 use zoom_recording_core::ledger::{DestinationConfig, Ledger};
 use zoom_recording_core::manifest::{metadata_paths, MeetingManifest, MonthlyIndex};
 use zoom_recording_core::model::{AssetKind, MeetingRecord, RecordingAsset};
-use zoom_recording_core::queue::{QueueLimits, RunReport, UploadQueue};
+use zoom_recording_core::queue::{QueueLimits, RunReport, UploadQueue, INDEX_INLINE_LIMIT};
 use zoom_recording_core::UploadJobStatus;
 
 use crate::api::ZoomApi;
@@ -42,9 +42,11 @@ use crate::model::{
 /// an arbitrary row cap.
 const VERIFIED_JOBS_SCAN_LIMIT: usize = i64::MAX as usize;
 
-/// Upper bound on destination metadata objects (the monthly index and meeting
-/// manifests). A broken provider response must not grow memory without limit.
-const MAX_OBJECT_BYTES: u64 = 8 * 1024 * 1024;
+/// Per-meeting manifests are small JSON documents; a broken provider response
+/// must not grow memory without limit. The monthly index follows the shared
+/// core's inline limit instead, so the exporter can read an index it is allowed
+/// to create.
+const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
 
 type ManifestCacheKey = (String, Option<DateTime<Utc>>);
 type ManifestCache = HashMap<ManifestCacheKey, Option<MeetingManifest>>;
@@ -886,9 +888,13 @@ impl<'a> SyncEngine<'a> {
             }
         }
         let paths = metadata_paths(meeting_uuid, started_at, epoch());
-        let parsed = read_object(self.provider.as_ref(), &paths.manifest_path)
-            .await
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let parsed = read_object(
+            self.provider.as_ref(),
+            &paths.manifest_path,
+            MAX_MANIFEST_BYTES,
+        )
+        .await
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         self.manifest_cache.lock().await.insert(key, parsed.clone());
         parsed
     }
@@ -900,9 +906,13 @@ impl<'a> SyncEngine<'a> {
                 return cached.clone();
             }
         }
-        let parsed = read_object(self.provider.as_ref(), "index.json")
-            .await
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let parsed = read_object(
+            self.provider.as_ref(),
+            "index.json",
+            INDEX_INLINE_LIMIT as u64,
+        )
+        .await
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         *self.index_cache.lock().await = Some(parsed.clone());
         parsed
     }
@@ -1143,7 +1153,11 @@ fn epoch() -> DateTime<Utc> {
     DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_else(Utc::now)
 }
 
-async fn read_object(provider: &dyn DestinationProvider, key: &str) -> Option<Vec<u8>> {
+async fn read_object(
+    provider: &dyn DestinationProvider,
+    key: &str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
     if !provider.object_exists(key).await.ok()? {
         return None;
     }
@@ -1154,7 +1168,7 @@ async fn read_object(provider: &dyn DestinationProvider, key: &str) -> Option<Ve
         if chunk.is_empty() {
             break;
         }
-        if offset + chunk.len() as u64 > MAX_OBJECT_BYTES {
+        if offset + chunk.len() as u64 > max_bytes {
             return None;
         }
         offset += chunk.len() as u64;
@@ -2591,11 +2605,68 @@ mod tests {
         let cloud = Arc::new(FakeCloudDestination::new());
         let small = serde_json::to_vec(&"small".repeat(1024)).expect("small JSON serializes");
         cloud.put_object("small.json", small.clone());
-        assert_eq!(read_object(cloud.as_ref(), "small.json").await, Some(small));
+        assert_eq!(
+            read_object(cloud.as_ref(), "small.json", MAX_MANIFEST_BYTES).await,
+            Some(small)
+        );
         let oversized =
-            serde_json::to_vec(&"x".repeat(MAX_OBJECT_BYTES as usize)).expect("large JSON");
+            serde_json::to_vec(&"x".repeat(MAX_MANIFEST_BYTES as usize)).expect("large JSON");
         cloud.put_object("big.json", oversized);
-        assert_eq!(read_object(cloud.as_ref(), "big.json").await, None);
+        assert_eq!(
+            read_object(cloud.as_ref(), "big.json", MAX_MANIFEST_BYTES).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_an_index_larger_than_the_manifest_limit() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let cloud = Arc::new(FakeCloudDestination::new());
+        let topic = "x".repeat(9 * 1024 * 1024);
+        let index = serde_json::json!({
+            "schema_version": 1,
+            "updated_at": "2024-01-01T00:00:00Z",
+            "meetings": [{
+                "meeting_uuid": "meeting-big",
+                "topic": topic,
+                "manifest_path": "meetings/2024/01/01/meeting-big/manifest.json",
+                "files": []
+            }]
+        });
+        let bytes = serde_json::to_vec(&index).expect("index serializes");
+        assert!(bytes.len() as u64 > MAX_MANIFEST_BYTES);
+        assert!(bytes.len() as u64 <= INDEX_INLINE_LIMIT as u64);
+        cloud.put_object("index.json", bytes);
+
+        let destination = destination_config(&temp.path().join("destination"));
+        let ledger = Arc::new(Ledger::in_memory().expect("in-memory ledger"));
+        let api_server = TestServer::start(Vec::new()).await;
+        let tokens = test_tokens(&api_server.base_url());
+        let api = ZoomApi::new(tokens.clone(), Client::new(), test_retry());
+        let downloader = Downloader::new(tokens).expect("downloader builds");
+        let db = ExporterDb::open_in_memory().expect("exporter database");
+        let engine = SyncEngine::new(
+            &db,
+            ledger,
+            cloud.clone(),
+            destination,
+            &api,
+            &downloader,
+            &PlentyOfSpace,
+            temp.path().join("staging"),
+            None,
+        );
+        let parsed = engine.read_index().await.expect("large index is read");
+        assert_eq!(parsed.schema_version, 1);
+        assert_eq!(parsed.meetings.len(), 1);
+        assert_eq!(parsed.meetings[0].topic.as_deref(), Some(topic.as_str()));
+        // The same object exceeds the manifest cap; only the index path may
+        // read it.
+        assert_eq!(
+            read_object(cloud.as_ref(), "index.json", MAX_MANIFEST_BYTES).await,
+            None
+        );
+        api_server.shutdown().await;
     }
 
     #[tokio::test]
