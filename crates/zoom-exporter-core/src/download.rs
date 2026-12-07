@@ -298,6 +298,20 @@ pub fn preflight_download(
             available,
         });
     }
+    // A destination on another volume needs its own copy, so its free space
+    // must be checked independently of staging.
+    if let Some(root) = destination_root {
+        if !same_volume {
+            let destination_required = required_space(file_size, false);
+            let destination_available = probe.available_bytes(root)?;
+            if destination_available < destination_required {
+                return Err(ExporterError::DiskSpacePaused {
+                    required: destination_required,
+                    available: destination_available,
+                });
+            }
+        }
+    }
     Ok(DiskReservation {
         required,
         available,
@@ -1841,6 +1855,60 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(paused, ExporterError::DiskSpacePaused { .. }));
+    }
+
+    #[test]
+    fn different_volume_destination_requires_space_on_the_destination() {
+        struct Probe {
+            staging: u64,
+            destination: u64,
+        }
+        impl DiskProbe for Probe {
+            fn available_bytes(&self, path: &Path) -> Result<u64> {
+                if path == Path::new("/tmp/staging") {
+                    Ok(self.staging)
+                } else {
+                    Ok(self.destination)
+                }
+            }
+            fn same_volume(&self, _first: &Path, _second: &Path) -> Result<bool> {
+                Ok(false)
+            }
+        }
+        let size = 10 * 1024 * 1024;
+        let staging = Path::new("/tmp/staging");
+        let destination = Path::new("/tmp/destination");
+        let error = preflight_download(
+            &Probe {
+                staging: required_space(size, false),
+                destination: required_space(size, false) - 1,
+            },
+            staging,
+            Some(destination),
+            size,
+        )
+        .unwrap_err();
+        match error {
+            ExporterError::DiskSpacePaused {
+                required,
+                available,
+            } => {
+                assert_eq!(required, required_space(size, false));
+                assert_eq!(available, required_space(size, false) - 1);
+            }
+            other => panic!("expected destination disk pause, got {other:?}"),
+        }
+        let ok = preflight_download(
+            &Probe {
+                staging: required_space(size, false),
+                destination: required_space(size, false),
+            },
+            staging,
+            Some(destination),
+            size,
+        )
+        .unwrap();
+        assert!(!ok.same_volume);
     }
 
     #[test]
