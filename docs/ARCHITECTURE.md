@@ -170,15 +170,16 @@ open a real browser.
 
 ### Keychain adapter
 
-The exporter reuses the uploader agent's keychain helper semantics: a reference in
-`service/account` form, with `store_secret`, `load_secret`, `secret_exists`, and `delete_secret`.
+The exporter owns its keychain adapter. References use the `service/account` form and must
+start with the exporter's own `zoom-cloud-exporter` service namespace; `keychain::parse_reference`
+enforces that contract for config validation, `set_secret`, token storage, and secret reads.
 The Zoom OAuth bundle is stored as JSON under a single service/account reference such as
 `zoom-cloud-exporter/zoom-oauth`. Google Drive credentials use three distinct entries:
 `zoom-cloud-exporter/google-drive/client-id`,
 `zoom-cloud-exporter/google-drive/client-secret`, and
 `zoom-cloud-exporter/google-drive/refresh-token`. The destination provider factory resolves
-`$secret` placeholders through an injectable resolver; production uses the same keychain helper,
-and tests use a shared in-memory backend. A Zoom refresh rotation replaces only the Zoom bundle
+`$secret` placeholders through an injectable resolver; production reads the exporter's own OS
+keychain backend, and tests use a shared in-memory backend. A Zoom refresh rotation replaces only the Zoom bundle
 entry, and a Drive refresh-token rotation replaces only the Drive entry, so neither can clobber
 the other. Tests assert the references are distinct, that a Zoom bundle write leaves the Drive
 entries unchanged, and that a Drive write leaves the Zoom bundle unchanged. No test touches the

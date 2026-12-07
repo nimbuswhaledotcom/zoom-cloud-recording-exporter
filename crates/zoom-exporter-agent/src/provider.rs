@@ -12,7 +12,8 @@ use serde_json::Value;
 use zoom_exporter_core::error::{ExporterError, Result};
 use zoom_recording_core::destinations::DestinationProvider;
 use zoom_recording_core::ledger::DestinationConfig;
-use zoom_uploader_agent::credentials;
+
+use crate::keychain::{OsKeychainBackend, SecretBackend};
 
 const SECRET_MARKER: &str = "$secret";
 
@@ -49,14 +50,42 @@ pub trait SecretResolver: Send + Sync {
     fn resolve(&self, reference: &str) -> Result<String>;
 }
 
-/// Production resolver using the uploader agent's keychain helpers.
-pub struct OsKeychainResolver;
+/// Production resolver reading the exporter's own keychain namespace. The
+/// backend seam exists so tests can prove the namespace and missing-entry
+/// behavior without touching the real OS keychain.
+pub struct OsKeychainResolver {
+    backend: Arc<dyn SecretBackend>,
+}
+
+impl OsKeychainResolver {
+    pub fn new() -> Self {
+        Self::with_backend(Arc::new(OsKeychainBackend))
+    }
+
+    pub fn with_backend(backend: Arc<dyn SecretBackend>) -> Self {
+        Self { backend }
+    }
+}
+
+impl Default for OsKeychainResolver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl SecretResolver for OsKeychainResolver {
     fn resolve(&self, reference: &str) -> Result<String> {
-        credentials::load_secret(reference).map_err(|error| {
+        // Validate first so a foreign namespace is rejected before the backend
+        // is touched; this is the same contract `set_secret` enforces.
+        crate::keychain::parse_reference(reference)?;
+        let loaded = self.backend.load(reference).map_err(|error| {
             ExporterError::Keychain(format!(
                 "unable to read secret reference '{reference}': {error}"
+            ))
+        })?;
+        loaded.ok_or_else(|| {
+            ExporterError::Keychain(format!(
+                "secret reference '{reference}' is not present in the OS keychain"
             ))
         })
     }
@@ -138,7 +167,7 @@ pub fn destination_provider_with_resolver(
 
 /// Production provider factory using the OS keychain.
 pub fn destination_provider(config: &DestinationConfig) -> Result<Arc<dyn DestinationProvider>> {
-    destination_provider_with_resolver(config, &OsKeychainResolver)
+    destination_provider_with_resolver(config, &OsKeychainResolver::new())
 }
 
 #[cfg(test)]
@@ -282,5 +311,102 @@ mod tests {
         assert!(text.contains(GOOGLE_DRIVE_REFRESH_TOKEN_REFERENCE));
         assert!(!text.contains("drive-client-id-value"));
         assert!(!text.contains("drive-client-secret-value"));
+    }
+
+    #[test]
+    fn os_resolver_rejects_foreign_keychain_namespaces() {
+        let backend = Arc::new(MemorySecretBackend::new());
+        let resolver = OsKeychainResolver::with_backend(backend.clone());
+        for reference in [
+            "ZoomLocalUploader/foo",
+            "ZoomLocalUploader/zoom-oauth",
+            "no-slash",
+            "zoom-cloud-exporter/",
+        ] {
+            let error = resolver
+                .resolve(reference)
+                .expect_err("foreign or malformed reference must be rejected");
+            assert!(
+                matches!(error, ExporterError::Keychain(_)),
+                "expected a Keychain error for {reference}, got {error:?}"
+            );
+            assert!(
+                error.to_string().contains(reference),
+                "the error must name the rejected reference: {error}"
+            );
+            assert!(
+                crate::keychain::parse_reference(reference).is_err(),
+                "parse_reference must reject {reference} too"
+            );
+        }
+        let error = resolver
+            .resolve("ZoomLocalUploader/foo")
+            .expect_err("foreign namespace is rejected");
+        assert!(error.to_string().contains("zoom-cloud-exporter/"));
+        assert!(
+            backend.reads().is_empty(),
+            "the backend must not be probed for rejected references"
+        );
+    }
+
+    #[test]
+    fn os_resolver_accepts_the_same_exporter_references_set_secret_stores() {
+        let backend = Arc::new(MemorySecretBackend::new());
+        backend.put(
+            GOOGLE_DRIVE_CLIENT_SECRET_REFERENCE,
+            "drive-client-secret-value",
+        );
+        let resolver = OsKeychainResolver::with_backend(backend.clone());
+
+        assert_eq!(
+            resolver
+                .resolve(GOOGLE_DRIVE_CLIENT_SECRET_REFERENCE)
+                .expect("exporter namespace reference resolves"),
+            "drive-client-secret-value"
+        );
+        assert_eq!(
+            crate::keychain::parse_reference(GOOGLE_DRIVE_CLIENT_SECRET_REFERENCE)
+                .expect("parse_reference accepts what set_secret accepts"),
+            ("zoom-cloud-exporter", "google-drive/client-secret")
+        );
+        assert_eq!(
+            backend.reads(),
+            vec![GOOGLE_DRIVE_CLIENT_SECRET_REFERENCE.to_owned()]
+        );
+    }
+
+    struct FailingBackend;
+
+    impl SecretBackend for FailingBackend {
+        fn load(&self, _reference: &str) -> Result<Option<String>> {
+            Err(ExporterError::Message("keychain unavailable".into()))
+        }
+
+        fn store(&self, _reference: &str, _value: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn delete(&self, _reference: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn os_resolver_reports_missing_entries_and_backend_failures_as_keychain_errors() {
+        let resolver = OsKeychainResolver::with_backend(Arc::new(MemorySecretBackend::new()));
+        let error = resolver
+            .resolve(GOOGLE_DRIVE_REFRESH_TOKEN_REFERENCE)
+            .expect_err("missing entry must fail");
+        assert!(matches!(error, ExporterError::Keychain(_)));
+        assert!(error
+            .to_string()
+            .contains(GOOGLE_DRIVE_REFRESH_TOKEN_REFERENCE));
+
+        let resolver = OsKeychainResolver::with_backend(Arc::new(FailingBackend));
+        let error = resolver
+            .resolve(GOOGLE_DRIVE_CLIENT_ID_REFERENCE)
+            .expect_err("backend failure must fail");
+        assert!(matches!(error, ExporterError::Keychain(_)));
+        assert!(error.to_string().contains("keychain unavailable"));
     }
 }

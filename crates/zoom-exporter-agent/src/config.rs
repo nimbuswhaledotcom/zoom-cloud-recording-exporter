@@ -382,7 +382,7 @@ fn validate_secret_placeholders(destination: &DestinationConfig) -> Result<()> {
             .map(str::trim)
             .filter(|reference| !reference.is_empty());
         let valid = reference
-            .map(|reference| reference.contains('/'))
+            .map(|reference| crate::keychain::parse_reference(reference).is_ok())
             .unwrap_or(false);
         if !valid {
             return Err(ExporterError::Message(format!(
@@ -618,6 +618,41 @@ mod tests {
             .iter()
             .any(|destination| destination.id == "drive-primary"));
         assert_eq!(config.active_destination, before_active);
+    }
+
+    #[test]
+    fn secret_placeholders_must_use_the_exporter_keychain_namespace() {
+        let mut config = AppConfig {
+            data_dir: PathBuf::from("/tmp/exporter-data"),
+            ..Default::default()
+        };
+        config.destinations.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "drive-primary",
+                "name": "Google Drive",
+                "kind": "google_drive",
+                "concurrency": 1,
+                "config": {
+                    "client_id": { "$secret": GOOGLE_DRIVE_CLIENT_ID_REFERENCE },
+                    "client_secret": { "$secret": "ZoomLocalUploader/google-drive-client-secret" },
+                    "refresh_token": { "$secret": GOOGLE_DRIVE_REFRESH_TOKEN_REFERENCE },
+                    "root_folder_id": "folder-123"
+                }
+            }))
+            .expect("Drive destination config deserializes"),
+        );
+        config.active_destination = "drive-primary".into();
+        let error = config
+            .normalize()
+            .expect_err("foreign keychain namespace is rejected");
+        assert!(error.to_string().contains("client_secret"));
+        assert!(error.to_string().contains("$secret"));
+
+        config.destinations[0].config["client_secret"] =
+            serde_json::json!({ "$secret": GOOGLE_DRIVE_CLIENT_SECRET_REFERENCE });
+        config
+            .normalize()
+            .expect("exporter namespace placeholders normalize");
     }
 
     #[test]

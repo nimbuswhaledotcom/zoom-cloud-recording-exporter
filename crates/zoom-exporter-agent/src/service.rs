@@ -365,7 +365,7 @@ impl ExporterService {
             config,
             path,
             Arc::new(OsKeychainBackend),
-            Arc::new(OsKeychainResolver),
+            Arc::new(OsKeychainResolver::new()),
             Arc::new(SystemDiskProbe),
             Arc::new(SystemBrowser),
         )

@@ -16,12 +16,18 @@ pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Returns whether a secret reference exists in the OS keychain.
-///
-/// The exporter reuses the uploader agent's keychain helper semantics. This
-/// wrapper keeps the dependency surface explicit for the CLI.
+/// Returns whether a secret reference exists in the exporter's OS keychain
+/// namespace. References outside `zoom-cloud-exporter/` are treated as absent.
 pub fn secret_exists(reference: &str) -> bool {
-    zoom_uploader_agent::credentials::secret_exists(reference).unwrap_or(false)
+    use crate::keychain::{OsKeychainBackend, SecretBackend};
+
+    if crate::keychain::parse_reference(reference).is_err() {
+        return false;
+    }
+    OsKeychainBackend
+        .load(reference)
+        .map(|value| value.is_some())
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
