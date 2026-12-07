@@ -81,6 +81,8 @@ impl<'a> EnumerationEngine<'a> {
             let mut next_page_token: Option<String> = None;
             let mut used_tokens: HashSet<String> = HashSet::new();
             let mut pages_completed: u32 = 0;
+            let mut window_entries: Vec<MeetingListEntry> = Vec::new();
+            let mut window_seen: HashSet<String> = HashSet::new();
 
             loop {
                 let page_result = self
@@ -92,33 +94,10 @@ impl<'a> EnumerationEngine<'a> {
                         pages_completed += 1;
                         self.persist_observed_rate_limit()?;
                         for entry in page.meetings {
-                            if !seen_meetings.insert(entry.meeting.meeting_uuid.clone()) {
-                                continue;
-                            }
-                            match self.process_meeting(account_id, entry, &mut review).await {
-                                Ok(MeetingOutcome::Continue) => {}
-                                Ok(MeetingOutcome::Paused { until }) => {
-                                    self.db.record_sync_window(account_id, &window, "paused")?;
-                                    let _ = self.db.record_event(
-                                        account_id,
-                                        "warn",
-                                        "enumeration_paused",
-                                        Some(&format!("rate limit until {}", until.to_rfc3339())),
-                                    );
-                                    paused_until = Some(until);
-                                    break 'windows;
-                                }
-                                Err(error) => {
-                                    self.db.record_sync_window(account_id, &window, "failed")?;
-                                    self.db.finish_sync_run(run_id, "failed", false)?;
-                                    let _ = self.db.record_event(
-                                        account_id,
-                                        "error",
-                                        "enumeration_failed",
-                                        Some(&enumeration_error_detail(&error)),
-                                    );
-                                    return Err(error);
-                                }
+                            // Zoom's next_page_token expires quickly, so the
+                            // whole window is drained before detail calls.
+                            if window_seen.insert(entry.meeting.meeting_uuid.clone()) {
+                                window_entries.push(entry);
                             }
                         }
 
@@ -186,6 +165,37 @@ impl<'a> EnumerationEngine<'a> {
                             body,
                             rate_limit,
                         });
+                    }
+                    Err(error) => {
+                        self.db.record_sync_window(account_id, &window, "failed")?;
+                        self.db.finish_sync_run(run_id, "failed", false)?;
+                        let _ = self.db.record_event(
+                            account_id,
+                            "error",
+                            "enumeration_failed",
+                            Some(&enumeration_error_detail(&error)),
+                        );
+                        return Err(error);
+                    }
+                }
+            }
+
+            for entry in window_entries {
+                if !seen_meetings.insert(entry.meeting.meeting_uuid.clone()) {
+                    continue;
+                }
+                match self.process_meeting(account_id, entry, &mut review).await {
+                    Ok(MeetingOutcome::Continue) => {}
+                    Ok(MeetingOutcome::Paused { until }) => {
+                        self.db.record_sync_window(account_id, &window, "paused")?;
+                        let _ = self.db.record_event(
+                            account_id,
+                            "warn",
+                            "enumeration_paused",
+                            Some(&format!("rate limit until {}", until.to_rfc3339())),
+                        );
+                        paused_until = Some(until);
+                        break 'windows;
                     }
                     Err(error) => {
                         self.db.record_sync_window(account_id, &window, "failed")?;
@@ -454,7 +464,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enumerates_multiple_pages_with_one_use_tokens() {
+    async fn drains_all_window_pages_before_fetching_meeting_details() {
         let server = TestServer::start(vec![
             TestResponse::json(
                 200,
@@ -468,16 +478,16 @@ mod tests {
             ),
             TestResponse::json(
                 200,
-                &json!({"uuid": "meeting-1", "recording_files": [recording_file("file-1")]}),
-            ),
-            TestResponse::json(
-                200,
                 &json!({
                     "page_count": 2,
                     "page_size": 300,
                     "total_records": 2,
                     "meetings": [meeting_entry("meeting-2", "file-2")]
                 }),
+            ),
+            TestResponse::json(
+                200,
+                &json!({"uuid": "meeting-1", "recording_files": [recording_file("file-1")]}),
             ),
             TestResponse::json(
                 200,
@@ -499,8 +509,8 @@ mod tests {
         let requests = server.requests();
         assert_eq!(requests.len(), 4);
         assert!(!requests[0].target.contains("next_page_token"));
-        assert_eq!(requests[1].target, "/v2/meetings/meeting-1/recordings");
-        assert!(requests[2].target.contains("next_page_token=token-2"));
+        assert!(requests[1].target.contains("next_page_token=token-2"));
+        assert_eq!(requests[2].target, "/v2/meetings/meeting-1/recordings");
         assert_eq!(requests[3].target, "/v2/meetings/meeting-2/recordings");
         server.shutdown().await;
     }
