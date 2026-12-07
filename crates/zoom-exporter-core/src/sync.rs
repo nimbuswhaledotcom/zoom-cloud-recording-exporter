@@ -2371,7 +2371,7 @@ mod tests {
             .expect("upsert destination");
 
         let folder = temp.path().join("staging").join("bulk");
-        let mut assets = Vec::new();
+        let mut assets: Vec<serde_json::Value> = Vec::new();
         let mut asset_ids = Vec::new();
         for index in 0..1001u32 {
             let id = format!("asset-{index}");
@@ -2748,9 +2748,9 @@ mod tests {
         let cloud = Arc::new(FakeCloudDestination::new());
         let destination = destination_config(&temp.path().join("destination"));
         let ledger = Arc::new(Ledger::in_memory().expect("in-memory ledger"));
-        let mut review = review("meeting-1", "file-1", first_url, fixture.len(), start);
+        let mut combined = review("meeting-1", "file-1", first_url, fixture.len(), start);
         let second = review("meeting-2", "file-2", second_url, fixture.len(), start);
-        review.meetings.extend(second.meetings);
+        combined.meetings.extend(second.meetings);
 
         let report = {
             let engine = SyncEngine::new(
@@ -2765,7 +2765,7 @@ mod tests {
                 None,
             );
             engine
-                .sync_review("account-1", &review)
+                .sync_review("account-1", &combined)
                 .await
                 .expect("pause after the first meeting's batch is reported")
         };
