@@ -6,12 +6,14 @@
 //! rebuildable cache of Zoom-specific download state; a deleted exporter
 //! database must not cause an already-manifested file to be uploaded again.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use tokio::sync::Mutex as AsyncMutex;
 use zoom_recording_core::destinations::DestinationProvider;
 use zoom_recording_core::integrity::hash_file;
 use zoom_recording_core::ledger::{DestinationConfig, Ledger};
@@ -38,6 +40,10 @@ use crate::model::{
 /// above any realistic history, so a verified asset is never missed because of
 /// an arbitrary row cap.
 const VERIFIED_JOBS_SCAN_LIMIT: usize = i64::MAX as usize;
+
+/// Upper bound on destination metadata objects (the monthly index and meeting
+/// manifests). A broken provider response must not grow memory without limit.
+const MAX_OBJECT_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Cooperative run control supplied by the CLI or desktop shell. The exporter
 /// checks it between meetings and files, and mirrors it into the shared core
@@ -91,6 +97,8 @@ pub struct SyncEngine<'a> {
     staging_root: PathBuf,
     destination_root: Option<PathBuf>,
     control: Arc<dyn SyncControl>,
+    index_cache: AsyncMutex<Option<Option<MonthlyIndex>>>,
+    manifest_cache: AsyncMutex<HashMap<(String, Option<DateTime<Utc>>), Option<MeetingManifest>>>,
 }
 
 impl<'a> SyncEngine<'a> {
@@ -117,6 +125,8 @@ impl<'a> SyncEngine<'a> {
             staging_root,
             destination_root,
             control: Arc::new(NoopSyncControl),
+            index_cache: AsyncMutex::new(None),
+            manifest_cache: AsyncMutex::new(HashMap::new()),
         }
     }
 
@@ -182,6 +192,7 @@ impl<'a> SyncEngine<'a> {
         }
 
         report.core = self.run_core_queue(account_id).await?;
+        self.invalidate_destination_caches().await;
         self.reconcile_manifested(account_id, &mut report).await?;
         Ok(report)
     }
@@ -763,14 +774,40 @@ impl<'a> SyncEngine<'a> {
         meeting_uuid: &str,
         started_at: Option<DateTime<Utc>>,
     ) -> Option<MeetingManifest> {
+        let key = (meeting_uuid.to_owned(), started_at);
+        {
+            let cache = self.manifest_cache.lock().await;
+            if let Some(cached) = cache.get(&key) {
+                return cached.clone();
+            }
+        }
         let paths = metadata_paths(meeting_uuid, started_at, epoch());
-        let bytes = read_object(self.provider.as_ref(), &paths.manifest_path).await?;
-        serde_json::from_slice(&bytes).ok()
+        let parsed = read_object(self.provider.as_ref(), &paths.manifest_path)
+            .await
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        self.manifest_cache.lock().await.insert(key, parsed.clone());
+        parsed
     }
 
     async fn read_index(&self) -> Option<MonthlyIndex> {
-        let bytes = read_object(self.provider.as_ref(), "index.json").await?;
-        serde_json::from_slice(&bytes).ok()
+        {
+            let cache = self.index_cache.lock().await;
+            if let Some(cached) = cache.as_ref() {
+                return cached.clone();
+            }
+        }
+        let parsed = read_object(self.provider.as_ref(), "index.json")
+            .await
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        *self.index_cache.lock().await = Some(parsed.clone());
+        parsed
+    }
+
+    /// Clears destination metadata caches after the shared queue publishes new
+    /// manifests or index entries. A later read must observe those writes.
+    async fn invalidate_destination_caches(&self) {
+        *self.index_cache.lock().await = None;
+        self.manifest_cache.lock().await.clear();
     }
 
     fn persist_manifested(
@@ -1004,6 +1041,9 @@ async fn read_object(provider: &dyn DestinationProvider, key: &str) -> Option<Ve
         if chunk.is_empty() {
             break;
         }
+        if offset + chunk.len() as u64 > MAX_OBJECT_BYTES {
+            return None;
+        }
         offset += chunk.len() as u64;
         let chunk_len = chunk.len();
         bytes.extend(chunk);
@@ -1128,6 +1168,7 @@ mod tests {
         partials: Mutex<BTreeMap<String, Vec<u8>>>,
         uploads: AtomicUsize,
         small_writes: AtomicUsize,
+        reads: Mutex<BTreeMap<String, usize>>,
     }
 
     impl FakeCloudDestination {
@@ -1137,6 +1178,7 @@ mod tests {
                 partials: Mutex::new(BTreeMap::new()),
                 uploads: AtomicUsize::new(0),
                 small_writes: AtomicUsize::new(0),
+                reads: Mutex::new(BTreeMap::new()),
             }
         }
 
@@ -1161,6 +1203,15 @@ mod tests {
 
         fn small_writes(&self) -> usize {
             self.small_writes.load(Ordering::SeqCst)
+        }
+
+        fn reads(&self, key: &str) -> usize {
+            self.reads
+                .lock()
+                .expect("fake cloud reads poisoned")
+                .get(key)
+                .copied()
+                .unwrap_or(0)
         }
     }
 
@@ -1195,6 +1246,12 @@ mod tests {
             offset: u64,
             length: usize,
         ) -> DestinationResult<Vec<u8>> {
+            *self
+                .reads
+                .lock()
+                .expect("fake cloud reads poisoned")
+                .entry(key.to_owned())
+                .or_insert(0) += 1;
             let objects = self.objects.lock().expect("fake cloud objects poisoned");
             let Some(bytes) = objects.get(key) else {
                 return Ok(Vec::new());
@@ -2336,6 +2393,83 @@ mod tests {
             .core_has_verified_asset(&asset_ids[0])
             .expect("verified lookup"));
         api_server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn destination_metadata_is_cached_within_one_sync_pass() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let cloud = Arc::new(FakeCloudDestination::new());
+        let start = start_time();
+        let manifest_path =
+            metadata_paths("meeting-1", Some(start), epoch_for_test()).manifest_path;
+        cloud.put_object(
+            "index.json",
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "updated_at": "2024-01-01T00:00:00Z",
+                "meetings": []
+            }))
+            .expect("index serializes"),
+        );
+        cloud.put_object(
+            &manifest_path,
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "meeting_uuid": "meeting-1",
+                "updated_at": "2024-01-01T00:00:00Z",
+                "files": []
+            }))
+            .expect("manifest serializes"),
+        );
+        let destination = destination_config(&temp.path().join("destination"));
+        let ledger = Arc::new(Ledger::in_memory().expect("in-memory ledger"));
+        let api_server = TestServer::start(Vec::new()).await;
+        let tokens = test_tokens(&api_server.base_url());
+        let api = ZoomApi::new(tokens.clone(), Client::new(), test_retry());
+        let downloader = Downloader::new(tokens).expect("downloader builds");
+        let db = ExporterDb::open_in_memory().expect("exporter database");
+        let engine = SyncEngine::new(
+            &db,
+            ledger,
+            cloud.clone(),
+            destination,
+            &api,
+            &downloader,
+            &PlentyOfSpace,
+            temp.path().join("staging"),
+            None,
+        );
+        let _ = engine
+            .destination_asset_evidence("account-1", "meeting-1", "file-1", 1024, Some(start))
+            .await;
+        let _ = engine
+            .destination_asset_evidence("account-1", "meeting-1", "file-1", 1024, Some(start))
+            .await;
+        let _ = engine
+            .destination_asset_evidence("account-1", "meeting-2", "file-1", 1024, Some(start))
+            .await;
+        assert_eq!(cloud.reads("index.json"), 1);
+        assert_eq!(cloud.reads(&manifest_path), 1);
+
+        engine.invalidate_destination_caches().await;
+        let _ = engine
+            .destination_asset_evidence("account-1", "meeting-1", "file-1", 1024, Some(start))
+            .await;
+        assert_eq!(cloud.reads("index.json"), 2);
+        assert_eq!(cloud.reads(&manifest_path), 2);
+        api_server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn oversized_metadata_object_is_ignored() {
+        let cloud = Arc::new(FakeCloudDestination::new());
+        let small = serde_json::to_vec(&"small".repeat(1024)).expect("small JSON serializes");
+        cloud.put_object("small.json", small.clone());
+        assert_eq!(read_object(cloud.as_ref(), "small.json").await, Some(small));
+        let oversized =
+            serde_json::to_vec(&"x".repeat(MAX_OBJECT_BYTES as usize)).expect("large JSON");
+        cloud.put_object("big.json", oversized);
+        assert_eq!(read_object(cloud.as_ref(), "big.json").await, None);
     }
 
     #[tokio::test]
